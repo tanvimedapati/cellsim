@@ -1,0 +1,172 @@
+use serde::Deserialize;
+use std::path::Path;
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Run {
+    pub cell_id: String,
+    pub data_dir: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Ports {
+    pub epm_https: u16,
+    pub cgw_local: u16,
+    pub cpol: u16,
+    pub rcp_stub: u16,
+    pub eki_stub: u16,
+    pub cell_control: u16,
+    pub metrics_epm: u16,
+    pub metrics_cgw: u16,
+    pub metrics_cpol: u16,
+    pub metrics_rcp: u16,
+    pub metrics_eki: u16,
+    pub metrics_sim: u16,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Db {
+    pub pg_port: u16,
+    pub redis_port: u16,
+    pub cell_db: String,
+    pub rcp_db: String,
+    pub pg_user: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Tls {
+    pub dir: String,
+    pub client_cert_days: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Auth {
+    pub interval_s: u64,
+    pub max_failures: u32,
+    pub lockout_s: u64,
+    pub nonce_ttl_s: u64,
+    pub nonce_bytes: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Keys {
+    pub set_size: u32,
+    pub threshold: u32,
+    pub ttl_s: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Session {
+    pub keepalive_s: u64,
+    pub missed_keepalives: u32,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Cert {
+    pub life_s: u64,
+    pub renew_fraction: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Policy {
+    pub ack_target_s: u64,
+    pub offline_max_s: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Fleet {
+    pub endpoints: u32,
+    pub ramp_per_s: u32,
+    pub start_delay_max_s: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Targets {
+    pub auth_p99_ms: u64,
+    pub error_rate: f64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Settings {
+    pub run: Run,
+    pub ports: Ports,
+    pub db: Db,
+    pub tls: Tls,
+    pub auth: Auth,
+    pub keys: Keys,
+    pub session: Session,
+    pub cert: Cert,
+    pub policy: Policy,
+    pub fleet: Fleet,
+    pub targets: Targets,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum ConfigError {
+    #[error("cannot read {0}: {1}")]
+    Read(String, std::io::Error),
+    #[error("bad settings in {0}: {1}")]
+    Parse(String, toml::de::Error),
+}
+
+impl Settings {
+    pub fn parse(text: &str, name: &str) -> Result<Self, ConfigError> {
+        toml::from_str(text).map_err(|e| ConfigError::Parse(name.to_string(), e))
+    }
+
+    pub fn load(path: &Path) -> Result<Self, ConfigError> {
+        let name = path.display().to_string();
+        let text = std::fs::read_to_string(path).map_err(|e| ConfigError::Read(name.clone(), e))?;
+        Self::parse(&text, &name)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LAB_1K: &str = include_str!("../../../config/lab-1k.toml");
+
+    #[test]
+    fn lab_1k_parses() {
+        let s = Settings::parse(LAB_1K, "lab-1k").unwrap();
+        assert_eq!(s.fleet.endpoints, 1000);
+        assert_eq!(s.keys.set_size, 5);
+    }
+
+    #[test]
+    fn missing_setting_is_an_error() {
+        let cut = LAB_1K.replace("interval_s = 10\n", "");
+        assert!(Settings::parse(&cut, "cut").is_err());
+    }
+
+    #[test]
+    fn ports_are_all_different() {
+        let s = Settings::parse(LAB_1K, "lab-1k").unwrap();
+        let p = &s.ports;
+        let mut all = vec![
+            p.epm_https,
+            p.cgw_local,
+            p.cpol,
+            p.rcp_stub,
+            p.eki_stub,
+            p.cell_control,
+            p.metrics_epm,
+            p.metrics_cgw,
+            p.metrics_cpol,
+            p.metrics_rcp,
+            p.metrics_eki,
+            p.metrics_sim,
+            s.db.pg_port,
+            s.db.redis_port,
+        ];
+        all.sort();
+        all.dedup();
+        assert_eq!(all.len(), 14);
+    }
+
+    #[test]
+    fn threshold_is_below_set_size() {
+        let s = Settings::parse(LAB_1K, "lab-1k").unwrap();
+        assert!(s.keys.threshold < s.keys.set_size);
+    }
+}

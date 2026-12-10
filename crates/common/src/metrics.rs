@@ -1,0 +1,112 @@
+use metrics::{counter, gauge, histogram};
+use std::net::SocketAddr;
+use std::time::Duration;
+
+pub const REQUESTS_TOTAL: &str = "onedome_requests_total";
+pub const REQUEST_SECONDS: &str = "onedome_request_seconds";
+pub const OPEN_CONNECTIONS: &str = "onedome_open_connections";
+pub const KAUTH_CONSUMED: &str = "onedome_kauth_consumed_total";
+pub const KAUTH_REUSE_REFUSED: &str = "onedome_kauth_reuse_refused_total";
+pub const POLICY_ACK_SECONDS: &str = "onedome_policy_ack_seconds";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Dir {
+    In,
+    Reply,
+    Fwd,
+    FwdReply,
+}
+
+impl Dir {
+    pub fn label(self) -> &'static str {
+        match self {
+            Dir::In => "in",
+            Dir::Reply => "reply",
+            Dir::Fwd => "fwd",
+            Dir::FwdReply => "fwd_reply",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct Meter {
+    module: &'static str,
+}
+
+impl Meter {
+    pub fn new(module: &'static str) -> Self {
+        Self { module }
+    }
+
+    pub fn request(&self, kind: &'static str, dir: Dir, result: &'static str) {
+        counter!(REQUESTS_TOTAL, "module" => self.module, "type" => kind, "dir" => dir.label(), "result" => result).increment(1);
+    }
+
+    pub fn timed(&self, kind: &'static str, took: Duration) {
+        histogram!(REQUEST_SECONDS, "module" => self.module, "type" => kind)
+            .record(took.as_secs_f64());
+    }
+
+    pub fn connections(&self, open: f64) {
+        gauge!(OPEN_CONNECTIONS, "module" => self.module).set(open);
+    }
+
+    pub fn kauth_consumed(&self) {
+        counter!(KAUTH_CONSUMED, "module" => self.module).increment(1);
+    }
+
+    pub fn kauth_reuse_refused(&self) {
+        counter!(KAUTH_REUSE_REFUSED, "module" => self.module).increment(1);
+    }
+
+    pub fn policy_ack(&self, took: Duration) {
+        histogram!(POLICY_ACK_SECONDS, "module" => self.module).record(took.as_secs_f64());
+    }
+}
+
+pub fn install(addr: SocketAddr) -> Result<(), String> {
+    metrics_exporter_prometheus::PrometheusBuilder::new()
+        .with_http_listener(addr)
+        .install()
+        .map_err(|e| e.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn four_directions_have_distinct_labels() {
+        let mut l = vec![
+            Dir::In.label(),
+            Dir::Reply.label(),
+            Dir::Fwd.label(),
+            Dir::FwdReply.label(),
+        ];
+        l.sort();
+        l.dedup();
+        assert_eq!(l.len(), 4);
+    }
+
+    #[test]
+    fn metric_names_start_with_the_prefix() {
+        for n in [
+            REQUESTS_TOTAL,
+            REQUEST_SECONDS,
+            OPEN_CONNECTIONS,
+            KAUTH_CONSUMED,
+            KAUTH_REUSE_REFUSED,
+            POLICY_ACK_SECONDS,
+        ] {
+            assert!(n.starts_with("onedome_"));
+        }
+    }
+
+    #[test]
+    fn recording_without_an_exporter_does_not_panic() {
+        let m = Meter::new("test");
+        m.request("hello", Dir::In, "ok");
+        m.timed("hello", Duration::from_millis(1));
+        m.connections(1.0);
+    }
+}

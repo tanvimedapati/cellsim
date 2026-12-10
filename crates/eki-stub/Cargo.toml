@@ -1,0 +1,9 @@
+[package]
+name = "eki-stub"
+version.workspace = true
+edition.workspace = true
+publish.workspace = true
+
+[dependencies]
+proto.workspace = true
+common.workspace = true

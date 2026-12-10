@@ -1,0 +1,137 @@
+use crate::ep::Device;
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RegisterReq {
+    pub cell: String,
+    pub token: String,
+    pub csr: String,
+    pub device: Device,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DeregisterReq {
+    pub cell: String,
+    pub ep_id: String,
+    pub reason: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeysetReq {
+    pub cell: String,
+    pub tenant: String,
+    pub ep_id: String,
+    pub count: u32,
+    pub ttl_s: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct KeysetReply {
+    pub set_id: String,
+    pub ttl_s: u64,
+    pub keys_wrapped_cell: String,
+    pub keys_wrapped_ep: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CertSignReq {
+    pub cell: String,
+    pub ep_id: String,
+    pub csr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CertSignReply {
+    pub cert: String,
+    pub not_after: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeerQuery {
+    pub addr: String,
+    pub from_tenant: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeerReply {
+    pub ep_id: String,
+    pub tenant: String,
+    pub cell: String,
+    pub allow: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ControlKind {
+    EndpointAdded,
+    EndpointRemoved,
+    PolicyChanged,
+    Suspend,
+    Resume,
+    RevokeKeyset,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlMsg {
+    pub seq: u64,
+    pub kind: ControlKind,
+    pub tenant: String,
+    pub ep_id: Option<String>,
+    pub ver: Option<u64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ControlAck {
+    pub ack: u64,
+    pub applied_at: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct Telemetry {
+    pub cell: String,
+    pub window: u64,
+    pub counters: BTreeMap<String, u64>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn control_kinds_use_snake_case() {
+        assert_eq!(
+            serde_json::to_string(&ControlKind::EndpointAdded).unwrap(),
+            "\"endpoint_added\""
+        );
+        assert_eq!(
+            serde_json::to_string(&ControlKind::RevokeKeyset).unwrap(),
+            "\"revoke_keyset\""
+        );
+    }
+
+    #[test]
+    fn a_control_message_round_trips() {
+        let m = ControlMsg {
+            seq: 7,
+            kind: ControlKind::PolicyChanged,
+            tenant: "T1".into(),
+            ep_id: None,
+            ver: Some(42),
+        };
+        let s = serde_json::to_string(&m).unwrap();
+        assert_eq!(serde_json::from_str::<ControlMsg>(&s).unwrap(), m);
+    }
+
+    #[test]
+    fn a_keyset_request_carries_its_count() {
+        let r = KeysetReq {
+            cell: "c".into(),
+            tenant: "t".into(),
+            ep_id: "e".into(),
+            count: 5,
+            ttl_s: 30,
+        };
+        assert_eq!(serde_json::to_value(&r).unwrap()["count"], 5);
+    }
+}

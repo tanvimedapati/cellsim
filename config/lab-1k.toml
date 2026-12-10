@@ -1,0 +1,61 @@
+[run]
+cell_id = "cell-1"
+data_dir = "/home/ubuntu/cell-sim-run/lab-1k"
+
+[ports]
+epm_https = 18701
+cgw_local = 18702
+cpol = 18703
+rcp_stub = 18704
+eki_stub = 18705
+cell_control = 18706
+metrics_epm = 18711
+metrics_cgw = 18712
+metrics_cpol = 18713
+metrics_rcp = 18714
+metrics_eki = 18715
+metrics_sim = 18716
+
+[db]
+pg_port = 18732
+redis_port = 18733
+cell_db = "cell"
+rcp_db = "rcp"
+pg_user = "cellsim"
+
+[tls]
+dir = "/home/ubuntu/cell-sim-run/lab-1k/tls"
+client_cert_days = 1
+
+[auth]
+interval_s = 10
+max_failures = 5
+lockout_s = 300
+nonce_ttl_s = 30
+nonce_bytes = 32
+
+[keys]
+set_size = 5
+threshold = 2
+ttl_s = 30
+
+[session]
+keepalive_s = 60
+missed_keepalives = 2
+
+[cert]
+life_s = 3600
+renew_fraction = 0.8
+
+[policy]
+ack_target_s = 60
+offline_max_s = 3600
+
+[fleet]
+endpoints = 1000
+ramp_per_s = 50
+start_delay_max_s = 10
+
+[targets]
+auth_p99_ms = 500
+error_rate = 0.001
