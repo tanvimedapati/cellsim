@@ -30,6 +30,8 @@ pub struct KeysetReq {
 pub struct KeysetReply {
     pub set_id: String,
     pub ttl_s: u64,
+    pub generated_at: String,
+    pub expires_at: String,
     pub keys_wrapped_cell: String,
     pub keys_wrapped_ep: String,
 }

@@ -1,0 +1,315 @@
+//registrar
+//author : tanvi medapati
+use crate::ca::{CaError, TestCa};
+use crate::control::{Control, ControlError};
+use crate::tokens::TokenStore;
+use proto::ep::RegisterReply;
+use proto::error::ErrorCode;
+use proto::regional::{ControlKind, RegisterReq};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard};
+
+const ID_DIGITS: usize = 4;
+
+#[derive(Debug, thiserror::Error)]
+pub enum RegError {
+    #[error("token: {0:?}")]
+    Token(ErrorCode),
+    #[error(transparent)]
+    Ca(#[from] CaError),
+    #[error(transparent)]
+    Cell(#[from] ControlError),
+}
+
+impl RegError {
+    pub fn code(&self) -> ErrorCode {
+        match self {
+            RegError::Token(c) => *c,
+            RegError::Ca(CaError::Cert(_)) => ErrorCode::CsrMismatch,
+            RegError::Ca(_) | RegError::Cell(_) => ErrorCode::UpstreamUnavailable,
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Endpoint {
+    pub tenant: String,
+    pub group: String,
+    pub cell: String,
+    pub serial: String,
+}
+
+pub struct Registrar<C> {
+    tokens: TokenStore,
+    ca: TestCa,
+    control: C,
+    policy_ver: u64,
+    next: AtomicU64,
+    endpoints: Mutex<HashMap<String, Endpoint>>,
+}
+
+impl<C: Control> Registrar<C> {
+    pub fn new(ca: TestCa, control: C, policy_ver: u64) -> Self {
+        Self {
+            tokens: TokenStore::new(),
+            ca,
+            control,
+            policy_ver,
+            next: AtomicU64::new(1),
+            endpoints: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn tokens(&self) -> &TokenStore {
+        &self.tokens
+    }
+
+    pub fn endpoint(&self, ep_id: &str) -> Option<Endpoint> {
+        self.lock().get(ep_id).cloned()
+    }
+
+    pub fn count(&self) -> usize {
+        self.lock().len()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Endpoint>> {
+        self.endpoints.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn next_id(&self) -> String {
+        let n = self.next.fetch_add(1, Ordering::Relaxed);
+        format!("ep-{n:0ID_DIGITS$}")
+    }
+
+    pub fn register(&self, req: &RegisterReq, now_s: u64) -> Result<RegisterReply, RegError> {
+        self.tokens
+            .check(&req.token, now_s)
+            .map_err(RegError::Token)?;
+        let ep_id = self.next_id();
+        let issued = self.ca.issue(&req.csr, &ep_id, now_s)?;
+        let enrol = self
+            .tokens
+            .take(&req.token, now_s)
+            .map_err(RegError::Token)?;
+        self.lock().insert(
+            ep_id.clone(),
+            Endpoint {
+                tenant: enrol.tenant.clone(),
+                group: enrol.group,
+                cell: req.cell.clone(),
+                serial: issued.serial,
+            },
+        );
+        let sent = self.control.send(
+            ControlKind::EndpointAdded,
+            &enrol.tenant,
+            Some(&ep_id),
+            None,
+        );
+        if let Err(e) = sent {
+            self.lock().remove(&ep_id);
+            return Err(e.into());
+        }
+        Ok(RegisterReply {
+            ep_id,
+            tenant: enrol.tenant,
+            client_cert: issued.cert_pem,
+            ca_chain: self.ca.ca_pem(),
+            cells: vec![req.cell.clone()],
+            policy_ver: self.policy_ver,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use proto::ep::Device;
+    use rcgen::{CertificateParams, KeyPair};
+    use std::sync::Arc;
+    use std::thread;
+
+    const NOW: u64 = 1_800_000_000;
+    const TTL: u64 = 60;
+    const LIFE: u64 = 3600;
+    const POLICY_VER: u64 = 7;
+    const CELL: &str = "cell-1";
+    const THREADS: usize = 8;
+
+    type Log = Arc<Mutex<Vec<(ControlKind, String, Option<String>)>>>;
+
+    #[derive(Clone, Default)]
+    struct Rec {
+        log: Log,
+        down: bool,
+    }
+
+    impl Control for Rec {
+        fn send(
+            &self,
+            kind: ControlKind,
+            tenant: &str,
+            ep_id: Option<&str>,
+            _ver: Option<u64>,
+        ) -> Result<(), ControlError> {
+            if self.down {
+                return Err(ControlError::Down);
+            }
+            let row = (kind, tenant.to_string(), ep_id.map(str::to_string));
+            self.log.lock().unwrap().push(row);
+            Ok(())
+        }
+    }
+
+    fn reg(rec: Rec) -> Registrar<Rec> {
+        Registrar::new(TestCa::new("test ca", LIFE).unwrap(), rec, POLICY_VER)
+    }
+
+    fn csr() -> String {
+        let key = KeyPair::generate().unwrap();
+        let p = CertificateParams::new(Vec::<String>::new()).unwrap();
+        p.serialize_request(&key).unwrap().pem().unwrap()
+    }
+
+    fn req(token: &str, csr: &str) -> RegisterReq {
+        RegisterReq {
+            cell: CELL.into(),
+            token: token.into(),
+            csr: csr.into(),
+            device: Device {
+                os: "linux".into(),
+                agent_ver: "1".into(),
+                host: "h".into(),
+            },
+        }
+    }
+
+    fn token(r: &Registrar<Rec>) -> String {
+        r.tokens()
+            .make("T1", "finance", 1, TTL, NOW)
+            .unwrap()
+            .remove(0)
+    }
+
+    #[test]
+    fn ok() {
+        let r = reg(Rec::default());
+        let t = token(&r);
+        let out = r.register(&req(&t, &csr()), NOW).unwrap();
+        assert_eq!(out.ep_id, "ep-0001");
+        assert_eq!(out.tenant, "T1");
+        assert_eq!(out.cells, vec![CELL.to_string()]);
+        assert_eq!(out.policy_ver, POLICY_VER);
+        assert!(out.client_cert.contains("BEGIN CERTIFICATE"));
+        assert_eq!(out.ca_chain, r.ca.ca_pem());
+    }
+
+    #[test]
+    fn sent() {
+        let rec = Rec::default();
+        let r = reg(rec.clone());
+        let t = token(&r);
+        r.register(&req(&t, &csr()), NOW).unwrap();
+        let log = rec.log.lock().unwrap();
+        let want = (
+            ControlKind::EndpointAdded,
+            "T1".to_string(),
+            Some("ep-0001".to_string()),
+        );
+        assert_eq!(*log, vec![want]);
+    }
+
+    #[test]
+    fn stored() {
+        let r = reg(Rec::default());
+        let t = token(&r);
+        r.register(&req(&t, &csr()), NOW).unwrap();
+        let e = r.endpoint("ep-0001").unwrap();
+        assert_eq!((e.tenant.as_str(), e.group.as_str()), ("T1", "finance"));
+        assert_eq!(e.cell, CELL);
+    }
+
+    #[test]
+    fn ids() {
+        let r = reg(Rec::default());
+        let ts = r.tokens().make("T1", "finance", 2, TTL, NOW).unwrap();
+        let a = r.register(&req(&ts[0], &csr()), NOW).unwrap();
+        let b = r.register(&req(&ts[1], &csr()), NOW).unwrap();
+        assert_eq!((a.ep_id.as_str(), b.ep_id.as_str()), ("ep-0001", "ep-0002"));
+    }
+
+    #[test]
+    fn twice() {
+        let rec = Rec::default();
+        let r = reg(rec.clone());
+        let t = token(&r);
+        r.register(&req(&t, &csr()), NOW).unwrap();
+        let e = r.register(&req(&t, &csr()), NOW).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::TokenUsed);
+        assert_eq!(rec.log.lock().unwrap().len(), 1);
+        assert_eq!(r.count(), 1);
+    }
+
+    #[test]
+    fn unknown() {
+        let rec = Rec::default();
+        let r = reg(rec.clone());
+        let e = r.register(&req("nope", &csr()), NOW).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::TokenInvalid);
+        assert!(rec.log.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn expired() {
+        let r = reg(Rec::default());
+        let t = token(&r);
+        let e = r.register(&req(&t, &csr()), NOW + TTL).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::TokenExpired);
+    }
+
+    #[test]
+    fn junk() {
+        let rec = Rec::default();
+        let r = reg(rec.clone());
+        let t = token(&r);
+        let e = r.register(&req(&t, "not a csr"), NOW).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::CsrMismatch);
+        assert!(r.register(&req(&t, &csr()), NOW).is_ok());
+    }
+
+    #[test]
+    fn down() {
+        let rec = Rec {
+            down: true,
+            ..Rec::default()
+        };
+        let r = reg(rec);
+        let t = token(&r);
+        let e = r.register(&req(&t, &csr()), NOW).unwrap_err();
+        assert_eq!(e.code(), ErrorCode::UpstreamUnavailable);
+        assert_eq!(r.count(), 0);
+    }
+
+    #[test]
+    fn race() {
+        let rec = Rec::default();
+        let r = Arc::new(reg(rec.clone()));
+        let t = token(&r);
+        let c = csr();
+        let hands: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let (r, q) = (r.clone(), req(&t, &c));
+                thread::spawn(move || r.register(&q, NOW).is_ok())
+            })
+            .collect();
+        let wins = hands
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|ok| *ok)
+            .count();
+        assert_eq!(wins, 1);
+        assert_eq!(rec.log.lock().unwrap().len(), 1);
+        assert_eq!(r.count(), 1);
+    }
+}

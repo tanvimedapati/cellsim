@@ -23,6 +23,15 @@ rustls-pemfile = "2"
 x509-parser = "0.16"
 metrics = "0.23"
 metrics-exporter-prometheus = { version = "0.15", default-features = false, features = ["http-listener"] }
-rcgen = "0.13"
+rcgen = { version = "0.13", features = ["x509-parser"] }
+time = { version = "0.3", features = ["formatting", "parsing"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+tower = { version = "0.5", features = ["util"] }
+http-body-util = "0.1"
+hmac = "0.12"
+sha2 = "0.10"
+hex = "0.4"
+getrandom = { version = "0.2", features = ["std"] }
+aes-kw = { version = "0.2", features = ["alloc"] }
 proto = { path = "crates/proto" }
 common = { path = "crates/common" }

@@ -37,7 +37,7 @@ nonce_bytes = 32
 [keys]
 set_size = 5
 threshold = 2
-ttl_s = 30
+ttl_s = 1500
 
 [session]
 keepalive_s = 60

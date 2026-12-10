@@ -7,3 +7,6 @@ publish.workspace = true
 [dependencies]
 proto.workspace = true
 common.workspace = true
+hmac.workspace = true
+sha2.workspace = true
+hex.workspace = true

@@ -73,6 +73,8 @@ pub enum EpReply {
         set_id: String,
         idx: u32,
         ttl_s: u64,
+        generated_at: String,
+        expires_at: String,
         keys_wrapped_ep: String,
     },
     #[serde(rename = "pong")]
@@ -205,6 +207,8 @@ mod tests {
             set_id: "s".into(),
             idx: 0,
             ttl_s: 30,
+            generated_at: "2026-12-10T09:15:00Z".into(),
+            expires_at: "2026-12-10T09:15:30Z".into(),
             keys_wrapped_ep: "k".into(),
         });
         rt(EpReply::Pong { policy_ver: 1 });

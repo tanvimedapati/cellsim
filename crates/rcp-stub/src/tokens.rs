@@ -1,0 +1,188 @@
+use proto::error::ErrorCode;
+use std::collections::HashMap;
+use std::sync::{Mutex, MutexGuard};
+
+pub const TOKEN_BYTES: usize = 16;
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Enrol {
+    pub tenant: String,
+    pub group: String,
+}
+
+struct Entry {
+    enrol: Enrol,
+    expires_at_s: u64,
+    used: bool,
+}
+
+#[derive(Default)]
+pub struct TokenStore {
+    map: Mutex<HashMap<String, Entry>>,
+}
+
+impl TokenStore {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HashMap<String, Entry>> {
+        self.map.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn make(
+        &self,
+        tenant: &str,
+        group: &str,
+        count: u32,
+        ttl_s: u64,
+        now_s: u64,
+    ) -> Result<Vec<String>, getrandom::Error> {
+        let mut out = Vec::with_capacity(count as usize);
+        let mut map = self.lock();
+        for _ in 0..count {
+            let mut raw = [0u8; TOKEN_BYTES];
+            getrandom::getrandom(&mut raw)?;
+            let token = hex::encode(raw);
+            map.insert(
+                token.clone(),
+                Entry {
+                    enrol: Enrol {
+                        tenant: tenant.to_string(),
+                        group: group.to_string(),
+                    },
+                    expires_at_s: now_s + ttl_s,
+                    used: false,
+                },
+            );
+            out.push(token);
+        }
+        Ok(out)
+    }
+
+    pub fn check(&self, token: &str, now_s: u64) -> Result<(), ErrorCode> {
+        verdict(self.lock().get(token), now_s)
+    }
+
+    pub fn take(&self, token: &str, now_s: u64) -> Result<Enrol, ErrorCode> {
+        let mut map = self.lock();
+        verdict(map.get(token), now_s)?;
+        let e = map.get_mut(token).ok_or(ErrorCode::TokenInvalid)?;
+        e.used = true;
+        Ok(e.enrol.clone())
+    }
+}
+
+fn verdict(e: Option<&Entry>, now_s: u64) -> Result<(), ErrorCode> {
+    let e = e.ok_or(ErrorCode::TokenInvalid)?;
+    if e.used {
+        Err(ErrorCode::TokenUsed)
+    } else if now_s >= e.expires_at_s {
+        Err(ErrorCode::TokenExpired)
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::Arc;
+    use std::thread;
+
+    const NOW: u64 = 100;
+    const TTL: u64 = 60;
+    const COUNT: u32 = 100;
+    const THREADS: usize = 8;
+
+    fn one(s: &TokenStore) -> String {
+        s.make("T1", "finance", 1, TTL, NOW).unwrap().remove(0)
+    }
+
+    #[test]
+    fn make() {
+        let s = TokenStore::new();
+        let t = s.make("T1", "finance", COUNT, TTL, NOW).unwrap();
+        assert_eq!(t.len(), COUNT as usize);
+        assert!(t.iter().all(|x| x.len() == TOKEN_BYTES * 2));
+    }
+
+    #[test]
+    fn unique() {
+        let s = TokenStore::new();
+        let mut t = s.make("T1", "finance", COUNT, TTL, NOW).unwrap();
+        t.sort();
+        t.dedup();
+        assert_eq!(t.len(), COUNT as usize);
+    }
+
+    #[test]
+    fn take() {
+        let s = TokenStore::new();
+        let t = one(&s);
+        let e = s.take(&t, NOW).unwrap();
+        assert_eq!((e.tenant.as_str(), e.group.as_str()), ("T1", "finance"));
+    }
+
+    #[test]
+    fn used() {
+        let s = TokenStore::new();
+        let t = one(&s);
+        s.take(&t, NOW).unwrap();
+        assert_eq!(s.take(&t, NOW), Err(ErrorCode::TokenUsed));
+    }
+
+    #[test]
+    fn unknown() {
+        let s = TokenStore::new();
+        assert_eq!(s.take("nope", NOW), Err(ErrorCode::TokenInvalid));
+    }
+
+    #[test]
+    fn expired() {
+        let s = TokenStore::new();
+        let t = one(&s);
+        assert_eq!(s.take(&t, NOW + TTL), Err(ErrorCode::TokenExpired));
+    }
+
+    #[test]
+    fn last_second() {
+        let s = TokenStore::new();
+        let t = one(&s);
+        assert!(s.take(&t, NOW + TTL - 1).is_ok());
+    }
+
+    #[test]
+    fn check() {
+        let s = TokenStore::new();
+        let t = one(&s);
+        assert_eq!(s.check(&t, NOW), Ok(()));
+        assert!(s.take(&t, NOW).is_ok());
+    }
+
+    #[test]
+    fn spent() {
+        let s = TokenStore::new();
+        let t = one(&s);
+        s.take(&t, NOW).unwrap();
+        assert_eq!(s.check(&t, NOW), Err(ErrorCode::TokenUsed));
+    }
+
+    #[test]
+    fn race() {
+        let s = Arc::new(TokenStore::new());
+        let t = one(&s);
+        let hands: Vec<_> = (0..THREADS)
+            .map(|_| {
+                let (s, t) = (s.clone(), t.clone());
+                thread::spawn(move || s.take(&t, NOW).is_ok())
+            })
+            .collect();
+        let wins = hands
+            .into_iter()
+            .map(|h| h.join().unwrap())
+            .filter(|ok| *ok)
+            .count();
+        assert_eq!(wins, 1);
+    }
+}
