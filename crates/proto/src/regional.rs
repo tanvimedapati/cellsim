@@ -1,3 +1,8 @@
+pub const GW_REGISTER: &str = "/gw/v1/register";
+pub const GW_KEYSETS: &str = "/gw/v1/keysets";
+pub const RCP_REGISTER: &str = "/rcp/v1/register";
+pub const EKI_KEYSETS: &str = "/eki/v1/keysets";
+
 use crate::ep::Device;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;

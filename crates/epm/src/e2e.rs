@@ -1,0 +1,310 @@
+use crate::auth::Authenticator;
+use crate::bundles::tests::sample;
+use crate::bundles::MemBundles;
+use crate::endpoints::{EndpointStore, PgEndpoints};
+use crate::failures::RedisFailures;
+use crate::handler::CellHandler;
+use crate::keysets::KeysetService;
+use crate::ledger::PgLedger;
+use crate::nonce::RedisNonceStore;
+use crate::regional::RegionalClient;
+use crate::register::RegisterHandler;
+use crate::tls_server::{app, serve, HANDSHAKE_TIMEOUT};
+use crate::verify::SoftVerifier;
+use axum::body::Body;
+use axum::http::Request;
+use axum::Router;
+use common::client::HttpClient;
+use common::config::Settings;
+use common::tls;
+use eki_stub::source::{KeySource, SeedSource, CELL_ROLE, EP_ROLE};
+use http_body_util::BodyExt;
+use proto::ep::{Device, EpReply, RegisterReply};
+use proto::error::{ErrorCode, ErrorReply};
+use proto::regional::{KeysetReply, KeysetReq, RegisterReq};
+use rcgen::{BasicConstraints, CertificateParams, DnType, IsCa, KeyPair};
+use rcp_stub::ca::TestCa;
+use sim_ep::agent::{now_s, Agent, Settings as AgentSettings};
+use sim_ep::identity::new_identity;
+use sim_ep::link::Link;
+use std::net::SocketAddr;
+use std::sync::atomic::{AtomicU32, Ordering};
+use std::sync::Arc;
+use std::time::Duration;
+use tokio::net::TcpListener;
+use tokio_rustls::TlsAcceptor;
+use tower::ServiceExt;
+
+const LAB_1K: &str = include_str!("../../../config/lab-1k.toml");
+const HOST: &str = "127.0.0.1";
+const SERVER_NAME: &str = "epm.cell.test";
+const CELL: &str = "cell-1";
+const TENANT: &str = "T1";
+const SEED: &[u8] = b"e2e-seed";
+const WAIT: Duration = Duration::from_secs(5);
+const FAST: Duration = Duration::from_millis(150);
+const CERT_LIFE_S: u64 = 3600;
+const NONCE_TTL: u64 = 30;
+const THRESHOLD: u32 = 2;
+const ROUNDS: u32 = 3;
+
+static NEXT: AtomicU32 = AtomicU32::new(0);
+
+struct Regional {
+    ca: TestCa,
+    eki: Router,
+    ep_id: String,
+}
+
+impl RegionalClient for Regional {
+    async fn register(&self, req: &RegisterReq) -> Result<RegisterReply, ErrorReply> {
+        let issued = self
+            .ca
+            .issue(&req.csr, &self.ep_id, now_s())
+            .map_err(|e| ErrorReply::new(ErrorCode::UpstreamUnavailable, e.to_string()))?;
+        Ok(RegisterReply {
+            ep_id: self.ep_id.clone(),
+            tenant: TENANT.into(),
+            client_cert: issued.cert_pem,
+            ca_chain: self.ca.ca_pem(),
+            cells: vec![req.cell.clone()],
+            policy_ver: 1,
+        })
+    }
+
+    async fn keyset(&self, req: &KeysetReq) -> Result<KeysetReply, ErrorReply> {
+        let http = Request::post("/eki/v1/keysets")
+            .header("content-type", "application/json")
+            .body(Body::from(serde_json::to_vec(req).unwrap()))
+            .unwrap();
+        let res = self.eki.clone().oneshot(http).await.unwrap();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        Ok(serde_json::from_slice(&bytes).unwrap())
+    }
+}
+
+struct Cell {
+    addr: SocketAddr,
+    server_ca: String,
+    client_ca: String,
+    ep_id: String,
+    eps: PgEndpoints,
+}
+
+fn make_ca() -> (rcgen::Certificate, KeyPair) {
+    let key = KeyPair::generate().unwrap();
+    let mut p = CertificateParams::new(vec![]).unwrap();
+    p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    p.distinguished_name.push(DnType::CommonName, "server ca");
+    (p.self_signed(&key).unwrap(), key)
+}
+
+async fn start_cell() -> Cell {
+    let cfg = Settings::parse(LAB_1K, "lab-1k").unwrap();
+    let (port, user, db) = (cfg.db.pg_port, &cfg.db.pg_user, &cfg.db.cell_db);
+    let eps = PgEndpoints::connect(HOST, port, user, db).await.unwrap();
+    let ledger = PgLedger::connect(HOST, port, user, db).await.unwrap();
+    let nonces = RedisNonceStore::connect(HOST, cfg.db.redis_port)
+        .await
+        .unwrap();
+    let failures = RedisFailures::connect(HOST, cfg.db.redis_port)
+        .await
+        .unwrap();
+    let verifier = Arc::new(SoftVerifier::new());
+    let auth = Authenticator::new(
+        nonces,
+        verifier.clone(),
+        ledger.clone(),
+        NONCE_TTL,
+        cfg.auth.nonce_bytes,
+    );
+    let ep_id = format!(
+        "ep-e2e-{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, Ordering::Relaxed)
+    );
+    let make_regional = || Regional {
+        ca: TestCa::new("client ca", CERT_LIFE_S).unwrap(),
+        eki: eki_stub::api::router(Arc::new(eki_stub::api::App {
+            source: SeedSource::new(SEED),
+            clock: now_s,
+        })),
+        ep_id: ep_id.clone(),
+    };
+    let regional = make_regional();
+    let client_ca = regional.ca.ca_pem();
+    let kek = SeedSource::new(SEED).kek(CELL_ROLE, CELL);
+    let keysets = KeysetService::new(make_regional_keys(&ep_id), verifier, ledger, CELL, kek);
+    let bundles = Arc::new(MemBundles::new());
+    let mut b = sample(TENANT, 1);
+    b.keys.threshold = THRESHOLD;
+    bundles.put(b);
+    let handler = CellHandler::new(
+        eps.clone(),
+        failures,
+        auth,
+        keysets,
+        bundles,
+        now_s,
+        NONCE_TTL,
+    );
+    let (server_ca, server_ca_key) = make_ca();
+    let key = KeyPair::generate().unwrap();
+    let mut p = CertificateParams::new(vec![SERVER_NAME.to_string()]).unwrap();
+    p.distinguished_name.push(DnType::CommonName, SERVER_NAME);
+    let cert = p.signed_by(&key, &server_ca, &server_ca_key).unwrap();
+    let tls_cfg = tls::server_config(
+        client_ca.as_bytes(),
+        cert.pem().as_bytes(),
+        key.serialize_pem().as_bytes(),
+    )
+    .unwrap();
+    let reg = Arc::new(RegisterHandler::new(regional, CELL));
+    let app = app(reg, Arc::new(handler));
+    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let addr = listener.local_addr().unwrap();
+    tokio::spawn(serve(
+        listener,
+        TlsAcceptor::from(tls_cfg),
+        app,
+        HANDSHAKE_TIMEOUT,
+    ));
+    Cell {
+        addr,
+        server_ca: server_ca.pem(),
+        client_ca,
+        ep_id,
+        eps,
+    }
+}
+
+fn make_regional_keys(ep_id: &str) -> Regional {
+    Regional {
+        ca: TestCa::new("unused", CERT_LIFE_S).unwrap(),
+        eki: eki_stub::api::router(Arc::new(eki_stub::api::App {
+            source: SeedSource::new(SEED),
+            clock: now_s,
+        })),
+        ep_id: ep_id.to_string(),
+    }
+}
+
+async fn clean(c: &Cell) {
+    let cfg = Settings::parse(LAB_1K, "lab-1k").unwrap();
+    let opts = sqlx::postgres::PgConnectOptions::new()
+        .host(HOST)
+        .port(cfg.db.pg_port)
+        .username(&cfg.db.pg_user)
+        .database(&cfg.db.cell_db);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(opts)
+        .await
+        .unwrap();
+    for q in [
+        "DELETE FROM kauth WHERE set_id IN (SELECT set_id FROM key_sets WHERE ep_id = $1)",
+        "DELETE FROM key_sets WHERE ep_id = $1",
+        "DELETE FROM audit WHERE ep_id = $1",
+        "DELETE FROM endpoints WHERE ep_id = $1",
+    ] {
+        sqlx::query(q).bind(&c.ep_id).execute(&pool).await.unwrap();
+    }
+}
+
+async fn enroll(c: &Cell) -> Agent {
+    let id = new_identity().unwrap();
+    let http_cfg = tls::client_config(c.server_ca.as_bytes(), None).unwrap();
+    let http = HttpClient::tls(c.addr, http_cfg, SERVER_NAME, WAIT).unwrap();
+    let body = proto::ep::RegisterRequest {
+        token: "tok".into(),
+        csr: id.csr_pem.clone(),
+        device: Device {
+            os: "linux".into(),
+            agent_ver: "sim".into(),
+            host: "h".into(),
+        },
+    };
+    let got: RegisterReply = http.call("/v1/register", &body).await.unwrap();
+    assert_eq!(got.ep_id, c.ep_id);
+    c.eps.add(&got.ep_id, &got.tenant, "0a").await.unwrap();
+    let cfg = tls::client_config(
+        c.server_ca.as_bytes(),
+        Some((got.client_cert.as_bytes(), id.key_pem.as_bytes())),
+    )
+    .unwrap();
+    let link = Link::open(c.addr, cfg, SERVER_NAME, WAIT).await.unwrap();
+    let settings = AgentSettings {
+        ep_id: c.ep_id.clone(),
+        kek: SeedSource::new(SEED).kek(EP_ROLE, &c.ep_id),
+        threshold: THRESHOLD,
+        step_wait: WAIT,
+        auth_every: Some(FAST),
+    };
+    let _ = &c.client_ca;
+    Agent::new(settings, link)
+}
+
+#[tokio::test]
+async fn loop_runs() {
+    common::metrics::testing::handle();
+    let c = start_cell().await;
+    let mut a = enroll(&c).await;
+    a.run(ROUNDS).await.unwrap();
+    assert_eq!(a.stats.ok, ROUNDS as u64);
+    assert_eq!(a.stats.failed, 0);
+    assert_eq!(a.stats.keysets, 1);
+    assert_eq!(a.keys_left(), 5 - ROUNDS);
+    for kind in ["hello", "auth.start", "auth.answer", "keyset.get"] {
+        for dir in ["in", "reply"] {
+            let n = common::metrics::testing::total(&[
+                ("module", "epm"),
+                ("type", kind),
+                ("dir", dir),
+                ("result", "ok"),
+            ]);
+            assert!(n >= 1, "{kind} {dir}");
+        }
+    }
+    clean(&c).await;
+}
+
+#[tokio::test]
+async fn replay() {
+    common::metrics::testing::handle();
+    let c = start_cell().await;
+    let mut a = enroll(&c).await;
+    a.run(1).await.unwrap();
+    match a.resend_last().await.unwrap() {
+        EpReply::Error(e) => assert_eq!(e.code, ErrorCode::NonceUnknown),
+        other => panic!("{other:?}"),
+    }
+    let errors = common::metrics::testing::total(&[
+        ("module", "epm"),
+        ("type", "auth.answer"),
+        ("dir", "reply"),
+        ("result", "error"),
+    ]);
+    assert!(errors >= 1);
+    clean(&c).await;
+}
+
+#[tokio::test]
+async fn reuse() {
+    let c = start_cell().await;
+    let mut a = enroll(&c).await;
+    a.run(1).await.unwrap();
+    match a.reuse_first().await.unwrap() {
+        EpReply::Error(e) => assert_eq!(e.code, ErrorCode::KeyUsed),
+        other => panic!("{other:?}"),
+    }
+    clean(&c).await;
+}
+
+#[tokio::test]
+async fn refill() {
+    let c = start_cell().await;
+    let mut a = enroll(&c).await;
+    a.run(5).await.unwrap();
+    assert_eq!(a.stats.ok, 5);
+    assert!(a.stats.keysets >= 2);
+    clean(&c).await;
+}

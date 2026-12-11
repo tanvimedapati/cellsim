@@ -1,7 +1,8 @@
 use common::ids::EpId;
-use common::metrics::{Dir, Meter};
+use common::metrics::{result_of, Dir, Meter};
 use proto::envelope::Envelope;
 use proto::ep::{EpPush, EpReply, EpRequest};
+use std::time::Instant;
 use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
@@ -70,8 +71,11 @@ impl<H: Handler> Session<H> {
             Ok(req) => {
                 let kind = kind_name(&req.msg);
                 self.meter.request(kind, Dir::In, "ok");
+                let started = Instant::now();
                 let reply = self.handler.handle(&self.ep, req.msg.clone()).await;
-                self.meter.request(kind, Dir::Reply, "ok");
+                let ok = !matches!(reply, EpReply::Error(_));
+                self.meter.request(kind, Dir::Reply, result_of(ok));
+                self.meter.timed(kind, started.elapsed());
                 Some(req.reply(now_ms(), reply))
             }
             Err(_) => {

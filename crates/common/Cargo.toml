@@ -16,6 +16,14 @@ rustls-pemfile.workspace = true
 x509-parser.workspace = true
 metrics.workspace = true
 metrics-exporter-prometheus.workspace = true
+axum.workspace = true
+tower.workspace = true
+hyper.workspace = true
+hyper-util.workspace = true
+http-body-util.workspace = true
+bytes.workspace = true
+proto.workspace = true
+hex.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true

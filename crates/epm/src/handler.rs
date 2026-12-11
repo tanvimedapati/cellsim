@@ -1,0 +1,864 @@
+use crate::auth::{AuthError, Authenticator};
+use crate::bundles::Bundles;
+use crate::endpoints::{EndpointStore, EpRecord};
+use crate::failures::FailureCounter;
+use crate::keysets::KeysetService;
+use crate::ledger::KeyLedger;
+use crate::nonce::NonceStore;
+use crate::regional::RegionalClient;
+use crate::session::Handler;
+use crate::verify::KeyVerifier;
+use common::ids::EpId;
+use cpol::engine::{decide, Ctx};
+use proto::ep::{EpReply, EpRequest};
+use proto::error::{ErrorCode, ErrorReply};
+use proto::policy::{Action, DecideReq, PolicyBundle};
+
+const SESSION_BYTES: usize = 8;
+
+pub struct CellHandler<E, F, N, V, L, B, R> {
+    endpoints: E,
+    failures: F,
+    auth: Authenticator<N, V, L>,
+    keysets: KeysetService<R, V, L>,
+    bundles: B,
+    clock: fn() -> u64,
+    challenge_retry_s: u64,
+}
+
+fn refuse(code: ErrorCode, msg: &str) -> EpReply {
+    EpReply::Error(ErrorReply::new(code, msg))
+}
+
+impl<E, F, N, V, L, B, R> CellHandler<E, F, N, V, L, B, R>
+where
+    E: EndpointStore + Send + Sync,
+    F: FailureCounter + Send + Sync,
+    N: NonceStore + Send + Sync,
+    V: KeyVerifier + Send + Sync,
+    L: KeyLedger + Send + Sync,
+    B: Bundles + Send + Sync,
+    R: RegionalClient + Send + Sync,
+{
+    pub fn new(
+        endpoints: E,
+        failures: F,
+        auth: Authenticator<N, V, L>,
+        keysets: KeysetService<R, V, L>,
+        bundles: B,
+        clock: fn() -> u64,
+        challenge_retry_s: u64,
+    ) -> Self {
+        Self {
+            endpoints,
+            failures,
+            auth,
+            keysets,
+            bundles,
+            clock,
+            challenge_retry_s,
+        }
+    }
+
+    async fn gate(
+        &self,
+        ep: &str,
+        rec: &EpRecord,
+        bundle: &PolicyBundle,
+        action: Action,
+        (sets_in_ttl, old_set_used_up): (u32, bool),
+    ) -> Option<EpReply> {
+        let failures = match self.failures.count(ep).await {
+            Ok(n) => n,
+            Err(e) => return Some(refuse(ErrorCode::UpstreamUnavailable, &e.0)),
+        };
+        let ctx = Ctx {
+            now_s: (self.clock)(),
+            enrolled: true,
+            status: rec.status,
+            failures,
+            sets_in_ttl,
+            old_set_used_up,
+            csr_matches: true,
+            offline_s: 0,
+            peer_bundle: None,
+        };
+        let req = DecideReq {
+            tenant: rec.tenant.clone(),
+            ep_id: ep.to_string(),
+            action,
+            peer_ep: None,
+        };
+        let d = decide(bundle, &req, &ctx);
+        if d.allow {
+            return None;
+        }
+        let code = d.reason.unwrap_or(ErrorCode::UpstreamUnavailable);
+        let mut reply = ErrorReply::new(code, "refused by policy");
+        if code == ErrorCode::LockedOut {
+            if let Ok(left) = self.failures.remaining_s(ep).await {
+                reply = reply.retry_after(left);
+            }
+        }
+        Some(EpReply::Error(reply))
+    }
+
+    async fn keyset(&self, ep: &str, rec: &EpRecord, bundle: &PolicyBundle) -> EpReply {
+        let standing = match self.keysets.standing(ep, bundle, (self.clock)()).await {
+            Ok(s) => s,
+            Err(e) => return EpReply::Error(e),
+        };
+        if let Some(denied) = self.gate(ep, rec, bundle, Action::Keyset, standing).await {
+            return denied;
+        }
+        match self.keysets.issue(ep, &rec.tenant, bundle).await {
+            Ok(i) => EpReply::KeysetOk {
+                set_id: i.set_id,
+                idx: 0,
+                ttl_s: i.ttl_s,
+                generated_at: i.generated_at,
+                expires_at: i.expires_at,
+                keys_wrapped_ep: i.keys_wrapped_ep,
+            },
+            Err(e) => EpReply::Error(e),
+        }
+    }
+
+    async fn hello(&self, ep: &str, bundle: &PolicyBundle) -> EpReply {
+        if let Err(e) = self.endpoints.touch(ep).await {
+            return refuse(ErrorCode::UpstreamUnavailable, &e.0);
+        }
+        let mut raw = [0u8; SESSION_BYTES];
+        if let Err(e) = getrandom::getrandom(&mut raw) {
+            return refuse(ErrorCode::UpstreamUnavailable, &e.to_string());
+        }
+        EpReply::HelloOk {
+            session: format!("sess-{}", hex::encode(raw)),
+            server_time: crate::session::now_ms(),
+            policy_ver: bundle.ver,
+            auth_interval_s: bundle.auth.interval_s,
+            keepalive_s: bundle.keepalive_s,
+        }
+    }
+
+    async fn start(&self, ep: &str) -> EpReply {
+        match self.auth.challenge(ep).await {
+            Ok(c) => EpReply::AuthChallenge {
+                nonce: c.nonce,
+                expires_in_s: c.expires_in_s,
+            },
+            Err(e) => self.failed(ep, e, 0).await,
+        }
+    }
+
+    async fn answer(
+        &self,
+        ep: &str,
+        bundle: &PolicyBundle,
+        (nonce, set_id, idx, mac): (&str, &str, u32, &str),
+    ) -> EpReply {
+        match self.auth.answer(ep, nonce, set_id, idx, mac).await {
+            Ok(g) => match self.failures.clear(ep).await {
+                Ok(()) => EpReply::AuthResult {
+                    ok: true,
+                    keys_left: g.keys_left,
+                    next_auth_s: bundle.auth.interval_s,
+                },
+                Err(e) => refuse(ErrorCode::UpstreamUnavailable, &e.0),
+            },
+            Err(e) => self.failed(ep, e, bundle.auth.lockout_s).await,
+        }
+    }
+
+    async fn failed(&self, ep: &str, why: AuthError, lockout_s: u64) -> EpReply {
+        if why == AuthError::BadMac {
+            if let Err(e) = self.failures.record(ep, lockout_s).await {
+                return refuse(ErrorCode::UpstreamUnavailable, &e.0);
+            }
+        }
+        let mut reply = ErrorReply::new(why.code(), "authentication refused");
+        if why == AuthError::ChallengeOpen {
+            reply = reply.retry_after(self.challenge_retry_s);
+        }
+        EpReply::Error(reply)
+    }
+}
+
+impl<E, F, N, V, L, B, R> Handler for CellHandler<E, F, N, V, L, B, R>
+where
+    E: EndpointStore + Send + Sync,
+    F: FailureCounter + Send + Sync,
+    N: NonceStore + Send + Sync,
+    V: KeyVerifier + Send + Sync,
+    L: KeyLedger + Send + Sync,
+    B: Bundles + Send + Sync,
+    R: RegionalClient + Send + Sync,
+{
+    async fn handle(&self, ep: &EpId, req: EpRequest) -> EpReply {
+        let id = ep.as_str();
+        let rec = match self.endpoints.get(id).await {
+            Ok(Some(r)) => r,
+            Ok(None) => return refuse(ErrorCode::UnknownEndpoint, "not enrolled in this cell"),
+            Err(e) => return refuse(ErrorCode::UpstreamUnavailable, &e.0),
+        };
+        let Some(bundle) = self.bundles.get(&rec.tenant) else {
+            return refuse(ErrorCode::UpstreamUnavailable, "no policy for this tenant");
+        };
+        match req {
+            EpRequest::Ping { .. } => EpReply::Pong {
+                policy_ver: bundle.ver,
+            },
+            EpRequest::Hello { .. } => match self
+                .gate(id, &rec, &bundle, Action::Hello, (0, false))
+                .await
+            {
+                Some(denied) => denied,
+                None => self.hello(id, &bundle).await,
+            },
+            EpRequest::AuthStart => {
+                match self.gate(id, &rec, &bundle, Action::Auth, (0, false)).await {
+                    Some(denied) => denied,
+                    None => self.start(id).await,
+                }
+            }
+            EpRequest::AuthAnswer {
+                nonce,
+                set_id,
+                idx,
+                mac,
+            } => match self.gate(id, &rec, &bundle, Action::Auth, (0, false)).await {
+                Some(denied) => denied,
+                None => self.answer(id, &bundle, (&nonce, &set_id, idx, &mac)).await,
+            },
+            EpRequest::KeysetGet { .. } => self.keyset(id, &rec, &bundle).await,
+            _ => refuse(ErrorCode::UpstreamUnavailable, "not built yet"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bundles::tests::sample;
+    use crate::bundles::MemBundles;
+    use crate::endpoints::PgEndpoints;
+    use crate::failures::RedisFailures;
+    use crate::ledger::PgLedger;
+    use crate::nonce::RedisNonceStore;
+    use crate::verify::SoftVerifier;
+    use axum::body::Body;
+    use axum::http::Request;
+    use axum::Router;
+    use base64::engine::general_purpose::STANDARD;
+    use base64::Engine;
+    use common::config::Settings;
+    use eki_stub::source::{KeySource, SeedSource, CELL_ROLE, EP_ROLE};
+    use eki_stub::wrap::KeyWrapper;
+    use hmac::{Hmac, Mac};
+    use http_body_util::BodyExt;
+    use proto::admin::EndpointStatus;
+    use proto::ep::RegisterReply;
+    use proto::regional::{KeysetReply, KeysetReq, RegisterReq};
+    use sha2::Sha256;
+    use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
+    use sqlx::PgPool;
+    use std::sync::atomic::{AtomicU32, Ordering};
+    use std::sync::Arc;
+    use std::time::{SystemTime, UNIX_EPOCH};
+    use tower::ServiceExt;
+
+    const LAB_1K: &str = include_str!("../../../config/lab-1k.toml");
+    const HOST: &str = "127.0.0.1";
+    const TENANT: &str = "T1";
+    const VER: u64 = 7;
+    const COUNT: u32 = 5;
+    const LIFE_S: u64 = 1500;
+    const NONCE_TTL: u64 = 30;
+    const MAX_FAILURES: u32 = 3;
+    const CELL: &str = "cell-1";
+    const SEED: &[u8] = b"handler-test-seed";
+
+    static NEXT: AtomicU32 = AtomicU32::new(0);
+
+    type H = CellHandler<
+        PgEndpoints,
+        RedisFailures,
+        RedisNonceStore,
+        Arc<SoftVerifier>,
+        PgLedger,
+        Arc<MemBundles>,
+        Eki,
+    >;
+
+    #[derive(Clone, Copy, PartialEq)]
+    enum Mode {
+        Real,
+        Down,
+        Garbage,
+        Short,
+    }
+
+    struct Eki {
+        app: Router,
+        mode: Mode,
+    }
+
+    impl Eki {
+        fn new(mode: Mode) -> Self {
+            let source = SeedSource::new(SEED);
+            let app = eki_stub::api::router(Arc::new(eki_stub::api::App {
+                source,
+                clock: now_s,
+            }));
+            Self { app, mode }
+        }
+    }
+
+    impl RegionalClient for Eki {
+        async fn register(&self, _req: &RegisterReq) -> Result<RegisterReply, ErrorReply> {
+            Err(ErrorReply::new(ErrorCode::UpstreamUnavailable, "unused"))
+        }
+
+        async fn keyset(&self, req: &KeysetReq) -> Result<KeysetReply, ErrorReply> {
+            if self.mode == Mode::Down {
+                return Err(ErrorReply::new(ErrorCode::UpstreamUnavailable, "down"));
+            }
+            let mut asked = req.clone();
+            if self.mode == Mode::Short {
+                asked.count -= 1;
+            }
+            let http = Request::post("/eki/v1/keysets")
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::to_vec(&asked).unwrap()))
+                .unwrap();
+            let res = self.app.clone().oneshot(http).await.unwrap();
+            let bytes = res.into_body().collect().await.unwrap().to_bytes();
+            let mut reply: KeysetReply = serde_json::from_slice(&bytes).unwrap();
+            if self.mode == Mode::Garbage {
+                reply.keys_wrapped_cell = "00ff".into();
+            }
+            Ok(reply)
+        }
+    }
+
+    impl Bundles for Arc<MemBundles> {
+        fn get(&self, tenant: &str) -> Option<Arc<PolicyBundle>> {
+            self.as_ref().get(tenant)
+        }
+    }
+
+    struct Rig {
+        h: H,
+        ep: EpId,
+        eps: PgEndpoints,
+        failures: RedisFailures,
+        bundles: Arc<MemBundles>,
+        pool: PgPool,
+    }
+
+    fn now_s() -> u64 {
+        SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_secs()
+    }
+
+    fn key(i: u32) -> Vec<u8> {
+        vec![i as u8 + 1; 32]
+    }
+
+    fn mac(i: u32, nonce_b64: &str, ep: &str) -> String {
+        let nonce = STANDARD.decode(nonce_b64).unwrap();
+        let mut m = Hmac::<Sha256>::new_from_slice(&key(i)).unwrap();
+        m.update(&nonce);
+        m.update(ep.as_bytes());
+        hex::encode(m.finalize().into_bytes())
+    }
+
+    async fn build(preset: bool, mode: Mode) -> Rig {
+        let cfg = Settings::parse(LAB_1K, "lab-1k").unwrap();
+        let (port, user, db) = (cfg.db.pg_port, &cfg.db.pg_user, &cfg.db.cell_db);
+        let eps = PgEndpoints::connect(HOST, port, user, db).await.unwrap();
+        let ledger = PgLedger::connect(HOST, port, user, db).await.unwrap();
+        let nonces = RedisNonceStore::connect(HOST, cfg.db.redis_port)
+            .await
+            .unwrap();
+        let failures = RedisFailures::connect(HOST, cfg.db.redis_port)
+            .await
+            .unwrap();
+        let opts = PgConnectOptions::new()
+            .host(HOST)
+            .port(port)
+            .username(user)
+            .database(db);
+        let pool = PgPoolOptions::new().connect_with(opts).await.unwrap();
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let id = format!("h-{}-{n}", std::process::id());
+        let set = format!("s-{id}");
+        eps.add(&id, TENANT, "0a").await.unwrap();
+        let verifier = Arc::new(SoftVerifier::new());
+        if preset {
+            let t = now_s();
+            ledger
+                .store_set(&id, &set, COUNT, t, t + LIFE_S)
+                .await
+                .unwrap();
+            verifier.install(&set, (0..COUNT).map(key).collect());
+        }
+        let auth = Authenticator::new(
+            nonces,
+            verifier.clone(),
+            ledger.clone(),
+            NONCE_TTL,
+            cfg.auth.nonce_bytes,
+        );
+        let cell_kek = SeedSource::new(SEED).kek(CELL_ROLE, CELL);
+        let keysets = KeysetService::new(Eki::new(mode), verifier, ledger, CELL, cell_kek);
+        let bundles = Arc::new(MemBundles::new());
+        let mut b = sample(TENANT, VER);
+        b.auth.max_failures = MAX_FAILURES;
+        bundles.put(b);
+        let h = CellHandler::new(
+            eps.clone(),
+            failures.clone(),
+            auth,
+            keysets,
+            bundles.clone(),
+            now_s,
+            NONCE_TTL,
+        );
+        Rig {
+            h,
+            ep: EpId::new(id),
+            eps,
+            failures,
+            bundles,
+            pool,
+        }
+    }
+
+    async fn rig() -> Rig {
+        build(true, Mode::Real).await
+    }
+
+    async fn clean(r: &Rig) {
+        let id = r.ep.as_str();
+        r.failures.clear(id).await.unwrap();
+        for q in [
+            "DELETE FROM audit WHERE ep_id = $1",
+            "DELETE FROM kauth WHERE set_id IN (SELECT set_id FROM key_sets WHERE ep_id = $1)",
+            "DELETE FROM key_sets WHERE ep_id = $1",
+            "DELETE FROM endpoints WHERE ep_id = $1",
+        ] {
+            sqlx::query(q).bind(id).execute(&r.pool).await.unwrap();
+        }
+    }
+
+    fn hello() -> EpRequest {
+        EpRequest::Hello {
+            agent_ver: "t".into(),
+            policy_ver: 0,
+            set_id: None,
+            keys_left: 0,
+        }
+    }
+
+    fn code(reply: &EpReply) -> ErrorCode {
+        match reply {
+            EpReply::Error(e) => e.code,
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn ask(r: &Rig, req: EpRequest) -> EpReply {
+        r.h.handle(&r.ep, req).await
+    }
+
+    async fn login(r: &Rig, idx: u32, key_idx: u32) -> EpReply {
+        let nonce = match ask(r, EpRequest::AuthStart).await {
+            EpReply::AuthChallenge { nonce, .. } => nonce,
+            other => return other,
+        };
+        let req = EpRequest::AuthAnswer {
+            mac: mac(key_idx, &nonce, r.ep.as_str()),
+            nonce,
+            set_id: format!("s-{}", r.ep.as_str()),
+            idx,
+        };
+        ask(r, req).await
+    }
+
+    #[tokio::test]
+    async fn hi() {
+        let r = rig().await;
+        match ask(&r, hello()).await {
+            EpReply::HelloOk {
+                session,
+                policy_ver,
+                auth_interval_s,
+                keepalive_s,
+                ..
+            } => {
+                assert!(session.starts_with("sess-"));
+                assert_eq!(policy_ver, VER);
+                assert_eq!(auth_interval_s, 600);
+                assert_eq!(keepalive_s, 60);
+            }
+            other => panic!("{other:?}"),
+        }
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn stranger() {
+        let r = rig().await;
+        clean(&r).await;
+        assert_eq!(code(&ask(&r, hello()).await), ErrorCode::UnknownEndpoint);
+    }
+
+    #[tokio::test]
+    async fn paused() {
+        let r = rig().await;
+        r.eps
+            .set_status(r.ep.as_str(), EndpointStatus::Suspended)
+            .await
+            .unwrap();
+        assert_eq!(code(&ask(&r, hello()).await), ErrorCode::Suspended);
+        assert_eq!(
+            code(&ask(&r, EpRequest::AuthStart).await),
+            ErrorCode::Suspended
+        );
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn good() {
+        let r = rig().await;
+        let want = EpReply::AuthResult {
+            ok: true,
+            keys_left: COUNT - 1,
+            next_auth_s: 600,
+        };
+        assert_eq!(login(&r, 0, 0).await, want);
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn replay() {
+        let r = rig().await;
+        let nonce = match ask(&r, EpRequest::AuthStart).await {
+            EpReply::AuthChallenge { nonce, .. } => nonce,
+            other => panic!("{other:?}"),
+        };
+        let req = EpRequest::AuthAnswer {
+            mac: mac(0, &nonce, r.ep.as_str()),
+            nonce,
+            set_id: format!("s-{}", r.ep.as_str()),
+            idx: 0,
+        };
+        assert!(matches!(
+            ask(&r, req.clone()).await,
+            EpReply::AuthResult { .. }
+        ));
+        assert_eq!(code(&ask(&r, req).await), ErrorCode::NonceUnknown);
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn reuse() {
+        let r = rig().await;
+        login(&r, 0, 0).await;
+        assert_eq!(code(&login(&r, 0, 0).await), ErrorCode::KeyUsed);
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn wrong() {
+        let r = rig().await;
+        assert_eq!(code(&login(&r, 0, 3).await), ErrorCode::BadMac);
+        assert_eq!(r.failures.count(r.ep.as_str()).await.unwrap(), 1);
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn locked() {
+        let r = rig().await;
+        for _ in 0..MAX_FAILURES {
+            assert_eq!(code(&login(&r, 0, 3).await), ErrorCode::BadMac);
+        }
+        match ask(&r, EpRequest::AuthStart).await {
+            EpReply::Error(e) => {
+                assert_eq!(e.code, ErrorCode::LockedOut);
+                assert!(e.retry_after_s.unwrap() > 0);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(code(&ask(&r, hello()).await), ErrorCode::LockedOut);
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn reset() {
+        let r = rig().await;
+        login(&r, 0, 3).await;
+        login(&r, 0, 3).await;
+        assert!(matches!(login(&r, 0, 0).await, EpReply::AuthResult { .. }));
+        assert_eq!(r.failures.count(r.ep.as_str()).await.unwrap(), 0);
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn used_only() {
+        let r = rig().await;
+        login(&r, 0, 0).await;
+        login(&r, 0, 0).await;
+        assert_eq!(r.failures.count(r.ep.as_str()).await.unwrap(), 0);
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn open() {
+        let r = rig().await;
+        ask(&r, EpRequest::AuthStart).await;
+        match ask(&r, EpRequest::AuthStart).await {
+            EpReply::Error(e) => {
+                assert_eq!(e.code, ErrorCode::Overloaded);
+                assert_eq!(e.retry_after_s, Some(NONCE_TTL));
+            }
+            other => panic!("{other:?}"),
+        }
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn no_policy() {
+        let r = rig().await;
+        let other = EpId::new(r.ep.as_str());
+        r.eps.add(other.as_str(), "T9", "0b").await.unwrap();
+        let got = r.h.handle(&other, hello()).await;
+        assert_eq!(code(&got), ErrorCode::UpstreamUnavailable);
+        assert!(r.bundles.get("T9").is_none());
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn ping() {
+        let r = rig().await;
+        let req = EpRequest::Ping {
+            tunnels: 0,
+            policy_ver: 0,
+        };
+        assert_eq!(ask(&r, req).await, EpReply::Pong { policy_ver: VER });
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn later() {
+        let r = rig().await;
+        let req = EpRequest::Status {
+            counters: Default::default(),
+        };
+        assert_eq!(code(&ask(&r, req).await), ErrorCode::UpstreamUnavailable);
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn seen() {
+        let r = rig().await;
+        ask(&r, hello()).await;
+        let row =
+            sqlx::query("SELECT last_seen IS NOT NULL AS seen FROM endpoints WHERE ep_id = $1")
+                .bind(r.ep.as_str())
+                .fetch_one(&r.pool)
+                .await
+                .unwrap();
+        assert!(sqlx::Row::get::<bool, _>(&row, "seen"));
+        clean(&r).await;
+    }
+
+    fn keyset_req() -> EpRequest {
+        EpRequest::KeysetGet {
+            reason: proto::ep::KeysetReason::First,
+        }
+    }
+
+    async fn get_set(r: &Rig) -> (String, Vec<[u8; 32]>) {
+        match ask(r, keyset_req()).await {
+            EpReply::KeysetOk {
+                set_id,
+                keys_wrapped_ep,
+                ..
+            } => {
+                let kek = SeedSource::new(SEED).kek(EP_ROLE, r.ep.as_str());
+                let keys = KeyWrapper::new(kek)
+                    .unwrap(&hex::decode(keys_wrapped_ep).unwrap())
+                    .unwrap();
+                (set_id, keys)
+            }
+            other => panic!("{other:?}"),
+        }
+    }
+
+    async fn login_with(r: &Rig, set_id: &str, idx: u32, key: &[u8; 32]) -> EpReply {
+        let nonce = match ask(r, EpRequest::AuthStart).await {
+            EpReply::AuthChallenge { nonce, .. } => nonce,
+            other => return other,
+        };
+        let mut m = Hmac::<Sha256>::new_from_slice(key).unwrap();
+        m.update(&STANDARD.decode(&nonce).unwrap());
+        m.update(r.ep.as_str().as_bytes());
+        let req = EpRequest::AuthAnswer {
+            mac: hex::encode(m.finalize().into_bytes()),
+            nonce,
+            set_id: set_id.to_string(),
+            idx,
+        };
+        ask(r, req).await
+    }
+
+    async fn stored_sets(r: &Rig) -> i64 {
+        let q = "SELECT count(*) AS n FROM key_sets WHERE ep_id = $1";
+        let row = sqlx::query(q)
+            .bind(r.ep.as_str())
+            .fetch_one(&r.pool)
+            .await
+            .unwrap();
+        sqlx::Row::get(&row, "n")
+    }
+
+    #[tokio::test]
+    async fn first() {
+        let r = build(false, Mode::Real).await;
+        match ask(&r, keyset_req()).await {
+            EpReply::KeysetOk {
+                set_id,
+                idx,
+                ttl_s,
+                generated_at,
+                expires_at,
+                ..
+            } => {
+                assert!(set_id.starts_with("s-"));
+                assert_eq!(idx, 0);
+                assert_eq!(ttl_s, 1500);
+                let at = |s: &str| {
+                    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+                        .unwrap()
+                        .unix_timestamp()
+                };
+                assert_eq!(at(&expires_at) - at(&generated_at), 1500);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(stored_sets(&r).await, 1);
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn cycle() {
+        let r = build(false, Mode::Real).await;
+        let (set, keys) = get_set(&r).await;
+        assert_eq!(keys.len(), COUNT as usize);
+        let want = EpReply::AuthResult {
+            ok: true,
+            keys_left: COUNT - 1,
+            next_auth_s: 600,
+        };
+        assert_eq!(login_with(&r, &set, 0, &keys[0]).await, want);
+        assert_eq!(
+            code(&login_with(&r, &set, 0, &keys[0]).await),
+            ErrorCode::KeyUsed
+        );
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn twice() {
+        let r = build(false, Mode::Real).await;
+        get_set(&r).await;
+        assert_eq!(
+            code(&ask(&r, keyset_req()).await),
+            ErrorCode::TooManyKeysets
+        );
+        assert_eq!(stored_sets(&r).await, 1);
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn low() {
+        let r = build(false, Mode::Real).await;
+        let (set, keys) = get_set(&r).await;
+        login_with(&r, &set, 0, &keys[0]).await;
+        login_with(&r, &set, 1, &keys[1]).await;
+        assert_eq!(
+            code(&ask(&r, keyset_req()).await),
+            ErrorCode::TooManyKeysets
+        );
+        login_with(&r, &set, 2, &keys[2]).await;
+        assert!(matches!(
+            ask(&r, keyset_req()).await,
+            EpReply::KeysetOk { .. }
+        ));
+        assert_eq!(stored_sets(&r).await, 2);
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn locked_out() {
+        let r = build(false, Mode::Real).await;
+        r.eps
+            .set_status(r.ep.as_str(), EndpointStatus::Suspended)
+            .await
+            .unwrap();
+        assert_eq!(code(&ask(&r, keyset_req()).await), ErrorCode::Suspended);
+        assert_eq!(stored_sets(&r).await, 0);
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn regional_down() {
+        let r = build(false, Mode::Down).await;
+        assert_eq!(
+            code(&ask(&r, keyset_req()).await),
+            ErrorCode::UpstreamUnavailable
+        );
+        assert_eq!(stored_sets(&r).await, 0);
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn garbage() {
+        let r = build(false, Mode::Garbage).await;
+        assert_eq!(
+            code(&ask(&r, keyset_req()).await),
+            ErrorCode::UpstreamUnavailable
+        );
+        assert_eq!(stored_sets(&r).await, 0);
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn short_set() {
+        let r = build(false, Mode::Short).await;
+        assert_eq!(
+            code(&ask(&r, keyset_req()).await),
+            ErrorCode::UpstreamUnavailable
+        );
+        assert_eq!(stored_sets(&r).await, 0);
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn noted() {
+        let r = build(false, Mode::Real).await;
+        let (set, _) = get_set(&r).await;
+        let row =
+            sqlx::query("SELECT detail FROM audit WHERE ep_id = $1 AND event = 'keyset.issued'")
+                .bind(r.ep.as_str())
+                .fetch_one(&r.pool)
+                .await
+                .unwrap();
+        assert_eq!(sqlx::Row::get::<String, _>(&row, "detail"), set);
+        clean(&r).await;
+    }
+}

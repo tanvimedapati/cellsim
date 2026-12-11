@@ -135,7 +135,7 @@ mod tests {
 
     #[test]
     fn missing_setting_is_an_error() {
-        let cut = LAB_1K.replace("interval_s = 10\n", "");
+        let cut = LAB_1K.replace("interval_s = 600\n", "");
         assert!(Settings::parse(&cut, "cut").is_err());
     }
 

@@ -28,7 +28,7 @@ dir = "/home/ubuntu/cell-sim-run/lab-1k/tls"
 client_cert_days = 1
 
 [auth]
-interval_s = 10
+interval_s = 600
 max_failures = 5
 lockout_s = 300
 nonce_ttl_s = 30

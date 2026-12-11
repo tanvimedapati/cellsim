@@ -1,0 +1,320 @@
+use crate::keyring::KeyRing;
+use crate::link::{Link, LinkError};
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine;
+use eki_stub::source::KEY_LEN;
+use eki_stub::wrap::KeyWrapper;
+use hmac::{Hmac, Mac};
+use proto::ep::{EpReply, EpRequest, KeysetReason};
+use proto::error::ErrorCode;
+use sha2::Sha256;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use time::format_description::well_known::Rfc3339;
+use time::OffsetDateTime;
+
+const AGENT_VER: &str = "sim-0.1";
+const PERCENT: f64 = 100.0;
+
+#[derive(Debug, thiserror::Error)]
+pub enum AgentError {
+    #[error("link: {0}")]
+    Link(#[from] LinkError),
+    #[error("refused: {0:?}")]
+    Refused(ErrorCode),
+    #[error("unexpected reply: {0}")]
+    Unexpected(String),
+    #[error("no key to answer with")]
+    NoKey,
+    #[error("key set did not open")]
+    BadSet,
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct Stats {
+    pub ok: u64,
+    pub failed: u64,
+    pub keysets: u64,
+    pub pings: u64,
+    pub took: Vec<Duration>,
+    pub last_keys_left: Option<u32>,
+    pub last_error: Option<String>,
+}
+
+impl Stats {
+    pub fn percentile(&self, pct: f64) -> Option<Duration> {
+        let mut sorted = self.took.clone();
+        sorted.sort();
+        let last = sorted.len().checked_sub(1)?;
+        let at = ((pct / PERCENT) * last as f64).ceil() as usize;
+        sorted.get(at.min(last)).copied()
+    }
+}
+
+pub struct Settings {
+    pub ep_id: String,
+    pub kek: [u8; KEY_LEN],
+    pub threshold: u32,
+    pub step_wait: Duration,
+    pub auth_every: Option<Duration>,
+}
+
+pub struct Agent {
+    cfg: Settings,
+    link: Link,
+    ring: KeyRing,
+    held: Option<(String, Vec<Vec<u8>>)>,
+    last_answer: Option<EpRequest>,
+    auth_every: Duration,
+    ping_every: Duration,
+    policy_ver: u64,
+    pub stats: Stats,
+}
+
+pub fn now_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn seconds_of(stamp: &str) -> Result<u64, AgentError> {
+    let t = OffsetDateTime::parse(stamp, &Rfc3339).map_err(|_| AgentError::BadSet)?;
+    u64::try_from(t.unix_timestamp()).map_err(|_| AgentError::BadSet)
+}
+
+fn refused(r: EpReply) -> AgentError {
+    match r {
+        EpReply::Error(e) => AgentError::Refused(e.code),
+        other => AgentError::Unexpected(format!("{other:?}")),
+    }
+}
+
+impl Agent {
+    pub fn new(cfg: Settings, link: Link) -> Self {
+        Self {
+            ring: KeyRing::new(cfg.threshold),
+            auth_every: cfg.auth_every.unwrap_or_default(),
+            cfg,
+            link,
+            held: None,
+            last_answer: None,
+            ping_every: Duration::ZERO,
+            policy_ver: 0,
+            stats: Stats::default(),
+        }
+    }
+
+    pub fn keys_left(&self) -> u32 {
+        self.ring.left()
+    }
+
+    pub async fn hello(&mut self) -> Result<(), AgentError> {
+        let req = EpRequest::Hello {
+            agent_ver: AGENT_VER.into(),
+            policy_ver: self.policy_ver,
+            set_id: self.held.as_ref().map(|h| h.0.clone()),
+            keys_left: self.ring.left(),
+        };
+        match self.link.ask(req, self.cfg.step_wait).await? {
+            EpReply::HelloOk {
+                policy_ver,
+                auth_interval_s,
+                keepalive_s,
+                ..
+            } => {
+                self.policy_ver = policy_ver;
+                self.ping_every = Duration::from_secs(keepalive_s);
+                if self.cfg.auth_every.is_none() {
+                    self.auth_every = Duration::from_secs(auth_interval_s);
+                }
+                Ok(())
+            }
+            other => Err(refused(other)),
+        }
+    }
+
+    pub async fn ping(&mut self) -> Result<(), AgentError> {
+        let req = EpRequest::Ping {
+            tunnels: 0,
+            policy_ver: self.policy_ver,
+        };
+        match self.link.ask(req, self.cfg.step_wait).await? {
+            EpReply::Pong { .. } => {
+                self.stats.pings += 1;
+                Ok(())
+            }
+            other => Err(refused(other)),
+        }
+    }
+
+    pub async fn keyset(&mut self, reason: KeysetReason) -> Result<(), AgentError> {
+        let reply = self
+            .link
+            .ask(EpRequest::KeysetGet { reason }, self.cfg.step_wait)
+            .await?;
+        let EpReply::KeysetOk {
+            set_id,
+            expires_at,
+            keys_wrapped_ep,
+            ..
+        } = reply
+        else {
+            return Err(refused(reply));
+        };
+        let wrapped = hex::decode(keys_wrapped_ep).map_err(|_| AgentError::BadSet)?;
+        let keys = KeyWrapper::new(self.cfg.kek)
+            .unwrap(&wrapped)
+            .ok_or(AgentError::BadSet)?;
+        let keys: Vec<Vec<u8>> = keys.iter().map(|k| k.to_vec()).collect();
+        self.ring
+            .install(&set_id, keys.clone(), seconds_of(&expires_at)?);
+        self.held = Some((set_id, keys));
+        self.stats.keysets += 1;
+        Ok(())
+    }
+
+    async fn challenge(&mut self) -> Result<String, AgentError> {
+        match self
+            .link
+            .ask(EpRequest::AuthStart, self.cfg.step_wait)
+            .await?
+        {
+            EpReply::AuthChallenge { nonce, .. } => Ok(nonce),
+            other => Err(refused(other)),
+        }
+    }
+
+    pub async fn auth_once(&mut self) -> Result<u32, AgentError> {
+        let started = Instant::now();
+        let out = self.try_auth().await;
+        match &out {
+            Ok(left) => {
+                self.stats.ok += 1;
+                self.stats.took.push(started.elapsed());
+                self.stats.last_keys_left = Some(*left);
+            }
+            Err(e) => {
+                self.stats.failed += 1;
+                self.stats.last_error = Some(e.to_string());
+            }
+        }
+        out
+    }
+
+    async fn try_auth(&mut self) -> Result<u32, AgentError> {
+        if let Some(reason) = self.ring.reason(now_s()) {
+            self.keyset(reason).await?;
+        }
+        let nonce = self.challenge().await?;
+        let raw = STANDARD
+            .decode(&nonce)
+            .map_err(|_| AgentError::Unexpected("nonce".into()))?;
+        let a = self
+            .ring
+            .answer(now_s(), &raw, &self.cfg.ep_id)
+            .ok_or(AgentError::NoKey)?;
+        let req = EpRequest::AuthAnswer {
+            nonce,
+            set_id: a.set_id,
+            idx: a.idx,
+            mac: a.mac,
+        };
+        self.last_answer = Some(req.clone());
+        match self.link.ask(req, self.cfg.step_wait).await? {
+            EpReply::AuthResult {
+                ok: true,
+                keys_left,
+                ..
+            } => Ok(keys_left),
+            other => Err(refused(other)),
+        }
+    }
+
+    pub async fn resend_last(&mut self) -> Result<EpReply, AgentError> {
+        let req = self.last_answer.clone().ok_or(AgentError::NoKey)?;
+        Ok(self.link.ask(req, self.cfg.step_wait).await?)
+    }
+
+    pub async fn reuse_first(&mut self) -> Result<EpReply, AgentError> {
+        let (set_id, keys) = self.held.clone().ok_or(AgentError::NoKey)?;
+        let nonce = self.challenge().await?;
+        let raw = STANDARD
+            .decode(&nonce)
+            .map_err(|_| AgentError::Unexpected("nonce".into()))?;
+        let mut m = Hmac::<Sha256>::new_from_slice(&keys[0]).map_err(|_| AgentError::BadSet)?;
+        m.update(&raw);
+        m.update(self.cfg.ep_id.as_bytes());
+        let req = EpRequest::AuthAnswer {
+            nonce,
+            set_id,
+            idx: 0,
+            mac: hex::encode(m.finalize().into_bytes()),
+        };
+        Ok(self.link.ask(req, self.cfg.step_wait).await?)
+    }
+
+    pub async fn run(&mut self, rounds: u32) -> Result<(), AgentError> {
+        self.run_with(rounds, |_| {}).await
+    }
+
+    pub async fn run_with(
+        &mut self,
+        rounds: u32,
+        mut tick: impl FnMut(&Stats),
+    ) -> Result<(), AgentError> {
+        self.hello().await?;
+        let start = tokio::time::Instant::now();
+        let mut next_auth = start;
+        let mut next_ping = start + self.ping_every;
+        let mut left = rounds;
+        while left > 0 {
+            let wake = if self.ping_every.is_zero() {
+                next_auth
+            } else {
+                next_auth.min(next_ping)
+            };
+            tokio::time::sleep_until(wake).await;
+            let now = tokio::time::Instant::now();
+            if now >= next_auth {
+                let _ = self.auth_once().await;
+                tick(&self.stats);
+                next_auth += self.auth_every;
+                left -= 1;
+            }
+            if !self.ping_every.is_zero() && now >= next_ping {
+                let _ = self.ping().await;
+                next_ping += self.ping_every;
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn stats(ms: &[u64]) -> Stats {
+        Stats {
+            took: ms.iter().map(|m| Duration::from_millis(*m)).collect(),
+            ..Stats::default()
+        }
+    }
+
+    #[test]
+    fn none() {
+        assert_eq!(stats(&[]).percentile(99.0), None);
+    }
+
+    #[test]
+    fn one() {
+        assert_eq!(stats(&[7]).percentile(99.0), Some(Duration::from_millis(7)));
+    }
+
+    #[test]
+    fn spread() {
+        let s = stats(&[50, 10, 40, 20, 30]);
+        assert_eq!(s.percentile(0.0), Some(Duration::from_millis(10)));
+        assert_eq!(s.percentile(50.0), Some(Duration::from_millis(30)));
+        assert_eq!(s.percentile(100.0), Some(Duration::from_millis(50)));
+    }
+}

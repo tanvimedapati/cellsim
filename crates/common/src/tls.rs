@@ -44,17 +44,23 @@ fn roots(ca_pem: &[u8]) -> Result<RootCertStore, TlsError> {
     Ok(store)
 }
 
-pub fn server_config(
+fn build_server(
     ca_pem: &[u8],
     cert_pem: &[u8],
     key_pem: &[u8],
+    require_client: bool,
 ) -> Result<Arc<ServerConfig>, TlsError> {
     let provider = provider();
-    let verifier =
-        WebPkiClientVerifier::builder_with_provider(Arc::new(roots(ca_pem)?), provider.clone())
-            .allow_unauthenticated()
-            .build()
-            .map_err(|e| TlsError::Config(e.to_string()))?;
+    let builder =
+        WebPkiClientVerifier::builder_with_provider(Arc::new(roots(ca_pem)?), provider.clone());
+    let builder = if require_client {
+        builder
+    } else {
+        builder.allow_unauthenticated()
+    };
+    let verifier = builder
+        .build()
+        .map_err(|e| TlsError::Config(e.to_string()))?;
     let cfg = ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
         .map_err(|e| TlsError::Config(e.to_string()))?
@@ -62,6 +68,22 @@ pub fn server_config(
         .with_single_cert(certs(cert_pem)?, key(key_pem)?)
         .map_err(|e| TlsError::Config(e.to_string()))?;
     Ok(Arc::new(cfg))
+}
+
+pub fn server_config(
+    ca_pem: &[u8],
+    cert_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<Arc<ServerConfig>, TlsError> {
+    build_server(ca_pem, cert_pem, key_pem, false)
+}
+
+pub fn server_config_strict(
+    ca_pem: &[u8],
+    cert_pem: &[u8],
+    key_pem: &[u8],
+) -> Result<Arc<ServerConfig>, TlsError> {
+    build_server(ca_pem, cert_pem, key_pem, true)
 }
 
 pub fn client_config(

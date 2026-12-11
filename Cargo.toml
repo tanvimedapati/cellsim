@@ -25,7 +25,7 @@ metrics = "0.23"
 metrics-exporter-prometheus = { version = "0.15", default-features = false, features = ["http-listener"] }
 rcgen = { version = "0.13", features = ["x509-parser"] }
 time = { version = "0.3", features = ["formatting", "parsing"] }
-axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "json", "tokio", "ws"] }
 tower = { version = "0.5", features = ["util"] }
 http-body-util = "0.1"
 hmac = "0.12"
@@ -35,3 +35,15 @@ getrandom = { version = "0.2", features = ["std"] }
 aes-kw = { version = "0.2", features = ["alloc"] }
 proto = { path = "crates/proto" }
 common = { path = "crates/common" }
+redis = { version = "0.27", default-features = false, features = ["tokio-comp"] }
+sqlx = { version = "0.8", default-features = false, features = ["runtime-tokio", "postgres"] }
+base64 = "0.22"
+cpol = { path = "crates/cpol" }
+tokio-tungstenite = "0.26"
+futures-util = "0.3"
+eki-stub = { path = "crates/eki-stub" }
+hyper = { version = "1", features = ["http1", "server", "client"] }
+hyper-util = { version = "0.1", features = ["tokio"] }
+bytes = "1"
+sim-ep = { path = "crates/sim-ep" }
+rcp-stub = { path = "crates/rcp-stub" }

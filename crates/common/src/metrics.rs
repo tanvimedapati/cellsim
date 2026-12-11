@@ -64,6 +64,48 @@ impl Meter {
     }
 }
 
+pub const OK: &str = "ok";
+pub const ERROR: &str = "error";
+pub const REFUSED: &str = "refused";
+
+pub fn result_of(ok: bool) -> &'static str {
+    if ok {
+        OK
+    } else {
+        ERROR
+    }
+}
+
+pub mod testing {
+    use metrics_exporter_prometheus::{PrometheusBuilder, PrometheusHandle};
+    use std::sync::OnceLock;
+
+    static HANDLE: OnceLock<PrometheusHandle> = OnceLock::new();
+
+    pub fn handle() -> &'static PrometheusHandle {
+        HANDLE.get_or_init(|| {
+            let recorder = PrometheusBuilder::new().build_recorder();
+            let handle = recorder.handle();
+            let _ = metrics::set_global_recorder(recorder);
+            handle
+        })
+    }
+
+    pub fn total(labels: &[(&str, &str)]) -> u64 {
+        handle()
+            .render()
+            .lines()
+            .filter(|l| l.starts_with(super::REQUESTS_TOTAL))
+            .filter(|l| {
+                labels
+                    .iter()
+                    .all(|(k, v)| l.contains(&format!("{k}=\"{v}\"")))
+            })
+            .filter_map(|l| l.rsplit(' ').next()?.parse::<u64>().ok())
+            .sum()
+    }
+}
+
 pub fn install(addr: SocketAddr) -> Result<(), String> {
     metrics_exporter_prometheus::PrometheusBuilder::new()
         .with_http_listener(addr)
