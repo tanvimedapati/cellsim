@@ -72,6 +72,7 @@ impl Meter {
 pub const OK: &str = "ok";
 pub const ERROR: &str = "error";
 pub const REFUSED: &str = "refused";
+pub const DUPLICATE: &str = "duplicate";
 
 pub fn result_of(ok: bool) -> &'static str {
     if ok {

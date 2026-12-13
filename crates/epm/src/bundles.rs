@@ -1,14 +1,36 @@
-use proto::policy::PolicyBundle;
+use proto::policy::{PolicyBundle, SignedBundle};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
 
 pub trait Bundles {
     fn get(&self, tenant: &str) -> Option<Arc<PolicyBundle>>;
+
+    fn signed(&self, _tenant: &str) -> Option<Arc<SignedBundle>> {
+        None
+    }
+}
+
+impl<T: Bundles> Bundles for Arc<T> {
+    fn get(&self, tenant: &str) -> Option<Arc<PolicyBundle>> {
+        self.as_ref().get(tenant)
+    }
+
+    fn signed(&self, tenant: &str) -> Option<Arc<SignedBundle>> {
+        self.as_ref().signed(tenant)
+    }
 }
 
 #[derive(Default)]
 pub struct MemBundles {
     map: Mutex<HashMap<String, Arc<PolicyBundle>>>,
+    sealed: Mutex<HashMap<String, Arc<SignedBundle>>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum SealError {
+    Signature,
+    Body,
+    Older,
 }
 
 impl MemBundles {
@@ -20,41 +42,42 @@ impl MemBundles {
         let tenant = bundle.tenant.clone();
         self.map.lock().unwrap().insert(tenant, Arc::new(bundle));
     }
+
+    pub fn get_ver(&self, tenant: &str) -> Option<u64> {
+        self.map.lock().unwrap().get(tenant).map(|b| b.ver)
+    }
+
+    pub fn put_signed(&self, public_hex: &str, signed: SignedBundle) -> Result<u64, SealError> {
+        if !common::sign::verify(public_hex, &signed.body, &signed.sig) {
+            return Err(SealError::Signature);
+        }
+        let bundle: PolicyBundle =
+            serde_json::from_str(&signed.body).map_err(|_| SealError::Body)?;
+        if bundle.ver != signed.ver {
+            return Err(SealError::Body);
+        }
+        let mut map = self.map.lock().unwrap();
+        if map.get(&bundle.tenant).is_some_and(|b| b.ver > bundle.ver) {
+            return Err(SealError::Older);
+        }
+        let (tenant, ver) = (bundle.tenant.clone(), bundle.ver);
+        map.insert(tenant.clone(), Arc::new(bundle));
+        self.sealed.lock().unwrap().insert(tenant, Arc::new(signed));
+        Ok(ver)
+    }
 }
 
 impl Bundles for MemBundles {
     fn get(&self, tenant: &str) -> Option<Arc<PolicyBundle>> {
         self.map.lock().unwrap().get(tenant).cloned()
     }
-}
 
-pub fn from_settings(cfg: &common::config::Settings, tenant: &str, ver: u64) -> PolicyBundle {
-    use proto::policy::{AuthRules, CertRules, KeyRules};
-    PolicyBundle {
-        ver,
-        tenant: tenant.into(),
-        issued_at: 0,
-        auth: AuthRules {
-            interval_s: cfg.auth.interval_s,
-            max_failures: cfg.auth.max_failures,
-            lockout_s: cfg.auth.lockout_s,
-        },
-        keys: KeyRules {
-            set_size: cfg.keys.set_size,
-            threshold: cfg.keys.threshold,
-            ttl_s: cfg.keys.ttl_s,
-        },
-        keepalive_s: cfg.session.keepalive_s,
-        cert: CertRules {
-            life_s: cfg.cert.life_s,
-            renew_fraction: cfg.cert.renew_fraction,
-        },
-        groups: Default::default(),
-        peers: vec![],
-        cross_tenant: vec![],
-        offline_max_s: cfg.policy.offline_max_s,
+    fn signed(&self, tenant: &str) -> Option<Arc<SignedBundle>> {
+        self.sealed.lock().unwrap().get(tenant).cloned()
     }
 }
+
+pub use common::policy::from_settings;
 
 #[cfg(test)]
 pub mod tests {

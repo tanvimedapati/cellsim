@@ -7,9 +7,10 @@ use crate::handler::CellHandler;
 use crate::keysets::KeysetService;
 use crate::ledger::PgLedger;
 use crate::nonce::RedisNonceStore;
+use crate::push::{fanout_policy, Acks, Registry};
 use crate::regional::RegionalClient;
 use crate::register::RegisterHandler;
-use crate::tls_server::{app, serve, HANDSHAKE_TIMEOUT};
+use crate::tls_server::{app_with, serve, HANDSHAKE_TIMEOUT};
 use crate::verify::SoftVerifier;
 use axum::body::Body;
 use axum::http::Request;
@@ -47,6 +48,8 @@ const CERT_LIFE_S: u64 = 3600;
 const NONCE_TTL: u64 = 30;
 const THRESHOLD: u32 = 2;
 const ROUNDS: u32 = 3;
+const POLICY_SEED: common::sign::Seed = [11; 32];
+const RUN: Duration = Duration::from_secs(4);
 
 static NEXT: AtomicU32 = AtomicU32::new(0);
 
@@ -89,6 +92,9 @@ struct Cell {
     client_ca: String,
     ep_id: String,
     eps: PgEndpoints,
+    bundles: Arc<MemBundles>,
+    registry: Registry,
+    acks: Arc<Acks>,
 }
 
 fn make_ca() -> (rcgen::Certificate, KeyPair) {
@@ -144,10 +150,12 @@ async fn start_cell() -> Cell {
         failures,
         auth,
         keysets,
-        bundles,
+        bundles.clone(),
         now_s,
         NONCE_TTL,
     );
+    let acks = handler.acks();
+    let registry = Registry::default();
     let (server_ca, server_ca_key) = make_ca();
     let key = KeyPair::generate().unwrap();
     let mut p = CertificateParams::new(vec![SERVER_NAME.to_string()]).unwrap();
@@ -160,7 +168,7 @@ async fn start_cell() -> Cell {
     )
     .unwrap();
     let reg = Arc::new(RegisterHandler::new(regional, CELL));
-    let app = app(reg, Arc::new(handler));
+    let app = app_with(reg, Arc::new(handler), registry.clone());
     let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
     tokio::spawn(serve(
@@ -175,6 +183,9 @@ async fn start_cell() -> Cell {
         client_ca,
         ep_id,
         eps,
+        bundles,
+        registry,
+        acks,
     }
 }
 
@@ -211,6 +222,21 @@ async fn clean(c: &Cell) {
 }
 
 async fn enroll(c: &Cell) -> Agent {
+    enroll_with(c).await.0
+}
+
+fn agent_settings(c: &Cell) -> AgentSettings {
+    AgentSettings {
+        ep_id: c.ep_id.clone(),
+        kek: SeedSource::new(SEED).kek(EP_ROLE, &c.ep_id),
+        threshold: THRESHOLD,
+        step_wait: WAIT,
+        auth_every: Some(FAST),
+        policy_pub: common::sign::public_hex(&POLICY_SEED),
+    }
+}
+
+async fn enroll_with(c: &Cell) -> (Agent, Arc<tokio_rustls::rustls::ClientConfig>) {
     let id = new_identity().unwrap();
     let http_cfg = tls::client_config(c.server_ca.as_bytes(), None).unwrap();
     let http = HttpClient::tls(c.addr, http_cfg, SERVER_NAME, WAIT).unwrap();
@@ -231,16 +257,11 @@ async fn enroll(c: &Cell) -> Agent {
         Some((got.client_cert.as_bytes(), id.key_pem.as_bytes())),
     )
     .unwrap();
-    let link = Link::open(c.addr, cfg, SERVER_NAME, WAIT).await.unwrap();
-    let settings = AgentSettings {
-        ep_id: c.ep_id.clone(),
-        kek: SeedSource::new(SEED).kek(EP_ROLE, &c.ep_id),
-        threshold: THRESHOLD,
-        step_wait: WAIT,
-        auth_every: Some(FAST),
-    };
+    let link = Link::open(c.addr, cfg.clone(), SERVER_NAME, WAIT)
+        .await
+        .unwrap();
     let _ = &c.client_ca;
-    Agent::new(settings, link)
+    (Agent::new(agent_settings(c), link), cfg)
 }
 
 #[tokio::test]
@@ -306,5 +327,155 @@ async fn refill() {
     a.run(5).await.unwrap();
     assert_eq!(a.stats.ok, 5);
     assert!(a.stats.keysets >= 2);
+    clean(&c).await;
+}
+
+fn sealed(ver: u64) -> proto::policy::SignedBundle {
+    let body = serde_json::to_string(&sample(TENANT, ver)).unwrap();
+    proto::policy::SignedBundle {
+        ver,
+        sig: common::sign::sign(&POLICY_SEED, &body),
+        body,
+    }
+}
+
+async fn attached(c: &Cell) {
+    for _ in 0..200 {
+        if c.registry.holds(&c.ep_id) {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("session never registered");
+}
+
+async fn pool_of() -> sqlx::PgPool {
+    let cfg = Settings::parse(LAB_1K, "lab-1k").unwrap();
+    let opts = sqlx::postgres::PgConnectOptions::new()
+        .host(HOST)
+        .port(cfg.db.pg_port)
+        .username(&cfg.db.pg_user)
+        .database(&cfg.db.cell_db);
+    sqlx::postgres::PgPoolOptions::new()
+        .connect_with(opts)
+        .await
+        .unwrap()
+}
+
+async fn greeted(c: &Cell) {
+    let pool = pool_of().await;
+    for _ in 0..200 {
+        let seen: bool =
+            sqlx::query_scalar("SELECT last_seen IS NOT NULL FROM endpoints WHERE ep_id = $1")
+                .bind(&c.ep_id)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        if seen {
+            return;
+        }
+        tokio::time::sleep(Duration::from_millis(25)).await;
+    }
+    panic!("hello never arrived");
+}
+
+async fn acked_ver(c: &Cell) -> i64 {
+    let cfg = Settings::parse(LAB_1K, "lab-1k").unwrap();
+    let opts = sqlx::postgres::PgConnectOptions::new()
+        .host(HOST)
+        .port(cfg.db.pg_port)
+        .username(&cfg.db.pg_user)
+        .database(&cfg.db.cell_db);
+    let pool = sqlx::postgres::PgPoolOptions::new()
+        .connect_with(opts)
+        .await
+        .unwrap();
+    sqlx::query_scalar("SELECT policy_ver_acked FROM endpoints WHERE ep_id = $1")
+        .bind(&c.ep_id)
+        .fetch_one(&pool)
+        .await
+        .unwrap()
+}
+
+#[tokio::test]
+async fn push_policy() {
+    let c = start_cell().await;
+    let mut a = enroll(&c).await;
+    let until = tokio::time::Instant::now() + RUN;
+    let task = tokio::spawn(async move {
+        let _ = a.run_until(until).await;
+        a
+    });
+    attached(&c).await;
+    greeted(&c).await;
+    let key = common::sign::public_hex(&POLICY_SEED);
+    c.bundles.put_signed(&key, sealed(9)).unwrap();
+    let sent = fanout_policy(&c.registry, &c.acks, TENANT, 9);
+    assert_eq!(sent.sent, 1);
+    let a = task.await.unwrap();
+    assert_eq!(a.policy_ver(), 9);
+    assert_eq!(a.stats.policy_acks, 1);
+    assert_eq!(a.stats.last_acked_ver, 9);
+    assert_eq!(a.stats.policy_rejected, 0);
+    assert_eq!(acked_ver(&c).await, 9);
+    assert!(c.acks.took(TENANT, 9).is_some());
+    clean(&c).await;
+}
+
+#[tokio::test]
+async fn push_forged() {
+    let c = start_cell().await;
+    let mut a = enroll(&c).await;
+    let until = tokio::time::Instant::now() + RUN;
+    let task = tokio::spawn(async move {
+        let _ = a.run_until(until).await;
+        a
+    });
+    attached(&c).await;
+    greeted(&c).await;
+    let other = common::sign::public_hex(&[12; 32]);
+    c.bundles.put_signed(&other, sealed(9)).unwrap_err();
+    let mut forged = sealed(9);
+    forged.sig = common::sign::sign(&[12; 32], &forged.body);
+    let key = common::sign::public_hex(&[12; 32]);
+    c.bundles.put_signed(&key, forged).unwrap();
+    fanout_policy(&c.registry, &c.acks, TENANT, 9);
+    let a = task.await.unwrap();
+    assert_eq!(a.policy_ver(), 0);
+    assert_eq!(a.stats.policy_acks, 0);
+    assert_eq!(a.stats.policy_rejected, 1);
+    clean(&c).await;
+}
+
+#[tokio::test]
+async fn push_suspend() {
+    let c = start_cell().await;
+    let (mut a, cfg) = enroll_with(&c).await;
+    let until = tokio::time::Instant::now() + RUN;
+    let task = tokio::spawn(async move {
+        let out = a.run_until(until).await;
+        (a, out)
+    });
+    attached(&c).await;
+    greeted(&c).await;
+    c.eps
+        .set_status(&c.ep_id, proto::admin::EndpointStatus::Suspended)
+        .await
+        .unwrap();
+    let why = proto::ep::EpPush::Suspend {
+        reason: "test".into(),
+    };
+    assert!(c.registry.push_ep(&c.ep_id, why));
+    let (a, out) = task.await.unwrap();
+    assert!(out.is_ok());
+    assert!(a.suspended());
+    assert!(a.stats.suspended_at_ms.is_some());
+    let link = Link::open(c.addr, cfg, SERVER_NAME, WAIT).await.unwrap();
+    let mut again = Agent::new(agent_settings(&c), link);
+    let err = again.hello().await.unwrap_err();
+    assert!(matches!(
+        err,
+        sim_ep::agent::AgentError::Refused(ErrorCode::Suspended)
+    ));
     clean(&c).await;
 }

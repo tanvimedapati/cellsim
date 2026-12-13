@@ -14,6 +14,8 @@ pub const REGIONAL_KEY: &str = "regional.key";
 pub const CELL_CERT: &str = "cell.pem";
 pub const CELL_KEY: &str = "cell.key";
 pub const CLIENTS_CA: &str = "clients-ca.pem";
+pub const POLICY_SEED: &str = "policy.seed";
+pub const POLICY_PUB: &str = "policy.pub";
 pub const EPM_NAME: &str = "epm.cell.lab";
 pub const REGIONAL_NAME: &str = "regional.lab";
 

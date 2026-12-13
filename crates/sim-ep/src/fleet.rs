@@ -1,21 +1,26 @@
-use crate::agent::{Agent, Settings as AgentSettings, Stats};
+use crate::agent::{Agent, AgentError, Settings as AgentSettings, Stats};
 use crate::identity::new_identity;
 use crate::link::Link;
 use crate::recorder::{self, Recorder, Row};
 use crate::store::{self, Saved};
 use common::client::HttpClient;
-use common::pki::EPM_NAME;
+use common::config::Settings;
+use common::pki::{read, CA_CERT, EPM_NAME, POLICY_PUB};
 use common::tls;
+use eki_stub::seed;
 use eki_stub::source::{KeySource, SeedSource, EP_ROLE};
 use proto::ep::{Device, RegisterReply, RegisterRequest};
+use proto::error::{ErrorCode, ErrorReply};
 use serde::Serialize;
 use std::net::SocketAddr;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
+const FLEET_DIR: &str = "fleet";
+const STEP_WAIT: Duration = Duration::from_secs(10);
 const REGISTER_PATH: &str = "/v1/register";
 const OS: &str = "linux";
 const AGENT_VER: &str = "sim-0.1";
@@ -29,6 +34,7 @@ const SHIFT_C: u32 = 31;
 const FRACTION_BITS: u32 = 53;
 const SHOWN_DEAD: usize = 20;
 
+#[derive(Clone)]
 pub struct Plan {
     pub count: usize,
     pub dir: PathBuf,
@@ -42,6 +48,7 @@ pub struct Plan {
     pub run_for: Duration,
     pub ramp_per_s: u32,
     pub start_delay_max: Duration,
+    pub policy_pub: String,
 }
 
 #[derive(Default)]
@@ -49,6 +56,8 @@ pub struct Live {
     pub started: AtomicU64,
     pub connected: AtomicU64,
     pub dead: AtomicU64,
+    pub acked: Arc<AtomicU64>,
+    pub suspended: Arc<AtomicU64>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -63,6 +72,13 @@ pub struct Results {
     pub error_rate: f64,
     pub out_of_keys: u64,
     pub keysets: u64,
+    pub keysets_min: u64,
+    pub policy_acks: u64,
+    pub policy_rejected: u64,
+    pub last_ack_ms: Option<u64>,
+    pub suspended: usize,
+    pub refused_after: usize,
+    pub last_suspended_ms: Option<u64>,
     pub rows: Vec<Row>,
 }
 
@@ -71,6 +87,7 @@ struct Outcome {
     error: Option<String>,
     stats: Stats,
     rec: Recorder,
+    refused_after: bool,
 }
 
 pub fn unit(n: u64) -> f64 {
@@ -86,20 +103,14 @@ pub fn start_offset(n: usize, ramp_per_s: u32, delay_max: Duration) -> Duration 
     ramp + delay_max.mul_f64(unit(n as u64))
 }
 
-async fn identity(plan: &Plan, n: usize, rec: &mut Recorder) -> Result<(Saved, bool), String> {
-    if let Some(saved) = store::load(&plan.dir, n) {
-        return Ok((saved, false));
-    }
-    let token = plan
-        .tokens
-        .get(n)
-        .ok_or_else(|| format!("no token for endpoint {n}"))?;
-    let ident = new_identity().map_err(|e| e.to_string())?;
-    let cfg = tls::client_config(&plan.ca, None).map_err(|e| format!("{e:?}"))?;
-    let http =
-        HttpClient::tls(plan.addr, cfg, EPM_NAME, plan.step_wait).map_err(|e| format!("{e:?}"))?;
+pub async fn register(plan: &Plan, token: &str) -> Result<Saved, ErrorReply> {
+    let down = |why: String| ErrorReply::new(ErrorCode::UpstreamUnavailable, why);
+    let ident = new_identity().map_err(|e| down(e.to_string()))?;
+    let cfg = tls::client_config(&plan.ca, None).map_err(|e| down(format!("{e:?}")))?;
+    let http = HttpClient::tls(plan.addr, cfg, EPM_NAME, plan.step_wait)
+        .map_err(|e| down(format!("{e:?}")))?;
     let req = RegisterRequest {
-        token: token.clone(),
+        token: token.to_string(),
         csr: ident.csr_pem.clone(),
         device: Device {
             os: OS.into(),
@@ -107,16 +118,30 @@ async fn identity(plan: &Plan, n: usize, rec: &mut Recorder) -> Result<(Saved, b
             host: HOST.into(),
         },
     };
-    let started = Instant::now();
-    let out: Result<RegisterReply, _> = http.call(REGISTER_PATH, &req).await;
-    rec.record(recorder::REGISTER, started.elapsed(), out.is_ok());
-    let reply = out.map_err(|f| format!("register: {:?}", f.into_reply()))?;
-    let saved = Saved {
+    let reply: RegisterReply = http
+        .call(REGISTER_PATH, &req)
+        .await
+        .map_err(|f| f.into_reply())?;
+    Ok(Saved {
         ep_id: reply.ep_id,
         tenant: reply.tenant,
         cert_pem: reply.client_cert,
         key_pem: ident.key_pem,
-    };
+    })
+}
+
+pub async fn identity(plan: &Plan, n: usize, rec: &mut Recorder) -> Result<(Saved, bool), String> {
+    if let Some(saved) = store::load(&plan.dir, n) {
+        return Ok((saved, false));
+    }
+    let token = plan
+        .tokens
+        .get(n)
+        .ok_or_else(|| format!("no token for endpoint {n}"))?;
+    let started = Instant::now();
+    let out = register(plan, token).await;
+    rec.record(recorder::REGISTER, started.elapsed(), out.is_ok());
+    let saved = out.map_err(|r| format!("register: {r:?}"))?;
     store::save(&plan.dir, n, &saved).map_err(|e| e.to_string())?;
     Ok((saved, true))
 }
@@ -127,6 +152,7 @@ async fn one(plan: Arc<Plan>, n: usize, start: Instant, end: Instant, live: Arc<
         error: None,
         stats: Stats::default(),
         rec: Recorder::default(),
+        refused_after: false,
     };
     tokio::time::sleep_until(start).await;
     live.started.fetch_add(1, Ordering::Relaxed);
@@ -136,6 +162,32 @@ async fn one(plan: Arc<Plan>, n: usize, start: Instant, end: Instant, live: Arc<
         live.dead.fetch_add(1, Ordering::Relaxed);
     }
     out
+}
+
+pub fn settings_for(plan: &Plan, ep_id: &str) -> AgentSettings {
+    AgentSettings {
+        kek: SeedSource::new(&plan.seed).kek(EP_ROLE, ep_id),
+        ep_id: ep_id.to_string(),
+        threshold: plan.threshold,
+        step_wait: plan.step_wait,
+        auth_every: plan.auth_every,
+        policy_pub: plan.policy_pub.clone(),
+    }
+}
+
+async fn refused_again(plan: &Plan, saved: &Saved) -> bool {
+    let pair = (saved.cert_pem.as_bytes(), saved.key_pem.as_bytes());
+    let Ok(cfg) = tls::client_config(&plan.ca, Some(pair)) else {
+        return false;
+    };
+    let Ok(link) = Link::open(plan.addr, cfg, EPM_NAME, plan.step_wait).await else {
+        return false;
+    };
+    let mut agent = Agent::new(settings_for(plan, &saved.ep_id), link);
+    matches!(
+        agent.hello().await,
+        Err(AgentError::Refused(ErrorCode::Suspended))
+    )
 }
 
 async fn session(
@@ -152,20 +204,54 @@ async fn session(
     let link = Link::open(plan.addr, cfg, EPM_NAME, plan.step_wait)
         .await
         .map_err(|e| e.to_string())?;
-    let settings = AgentSettings {
-        kek: SeedSource::new(&plan.seed).kek(EP_ROLE, &saved.ep_id),
-        ep_id: saved.ep_id,
-        threshold: plan.threshold,
-        step_wait: plan.step_wait,
-        auth_every: plan.auth_every,
-    };
-    let mut agent = Agent::new(settings, link);
+    let mut agent = Agent::new(settings_for(plan, &saved.ep_id), link);
+    agent.on_ack = Some(live.acked.clone());
+    agent.on_suspend = Some(live.suspended.clone());
     live.connected.fetch_add(1, Ordering::Relaxed);
     let ran = agent.run_until(end).await;
     live.connected.fetch_sub(1, Ordering::Relaxed);
+    live.acked
+        .fetch_add(agent.stats.policy_acks, Ordering::Relaxed);
     out.stats = agent.stats.clone();
     out.rec.merge(std::mem::take(&mut agent.rec));
+    if agent.suspended() {
+        out.refused_after = refused_again(plan, &saved).await;
+        return Ok(());
+    }
     ran.map_err(|e| e.to_string())
+}
+
+pub fn policy_pub(cfg: &Settings) -> String {
+    read(Path::new(&cfg.tls.dir), POLICY_PUB)
+        .ok()
+        .and_then(|b| String::from_utf8(b).ok())
+        .map_or_else(String::new, |s| s.trim().to_string())
+}
+
+pub fn plan_from_config(
+    cfg: &Settings,
+    addr: SocketAddr,
+    tokens: Vec<String>,
+    count: usize,
+    run_for: Duration,
+    auth_every: Option<Duration>,
+) -> Result<Plan, Box<dyn std::error::Error>> {
+    let data = Path::new(&cfg.run.data_dir);
+    Ok(Plan {
+        count,
+        dir: data.join(FLEET_DIR),
+        addr,
+        ca: read(Path::new(&cfg.tls.dir), CA_CERT)?,
+        tokens,
+        seed: seed::load_or_create(data)?,
+        threshold: cfg.keys.threshold,
+        step_wait: STEP_WAIT,
+        auth_every,
+        run_for,
+        ramp_per_s: cfg.fleet.ramp_per_s,
+        start_delay_max: Duration::from_secs(cfg.fleet.start_delay_max_s),
+        policy_pub: policy_pub(cfg),
+    })
 }
 
 pub async fn run(plan: Arc<Plan>, live: Arc<Live>) -> Results {
@@ -189,6 +275,13 @@ pub async fn run(plan: Arc<Plan>, live: Arc<Live>) -> Results {
         error_rate: 0.0,
         out_of_keys: 0,
         keysets: 0,
+        keysets_min: u64::MAX,
+        policy_acks: 0,
+        policy_rejected: 0,
+        last_ack_ms: None,
+        suspended: 0,
+        refused_after: 0,
+        last_suspended_ms: None,
         rows: Vec::new(),
     };
     for t in tasks {
@@ -211,6 +304,17 @@ pub async fn run(plan: Arc<Plan>, live: Arc<Live>) -> Results {
         res.auth_failed += o.stats.failed;
         res.out_of_keys += o.stats.out_of_keys;
         res.keysets += o.stats.keysets;
+        res.keysets_min = res.keysets_min.min(o.stats.keysets);
+        res.policy_acks += o.stats.policy_acks;
+        res.policy_rejected += o.stats.policy_rejected;
+        res.last_ack_ms = res.last_ack_ms.max(o.stats.last_ack_ms);
+        if o.stats.suspended_at_ms.is_some() {
+            res.suspended += 1;
+            res.last_suspended_ms = res.last_suspended_ms.max(o.stats.suspended_at_ms);
+        }
+        if o.refused_after {
+            res.refused_after += 1;
+        }
         rec.merge(o.rec);
     }
     let total = res.auth_ok + res.auth_failed;
@@ -219,6 +323,9 @@ pub async fn run(plan: Arc<Plan>, live: Arc<Live>) -> Results {
     } else {
         res.auth_failed as f64 / total as f64
     };
+    if res.keysets_min == u64::MAX {
+        res.keysets_min = 0;
+    }
     res.rows = rec.rows();
     res
 }

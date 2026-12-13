@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use tokio::sync::mpsc;
 
 pub const MODULE: &str = "epm";
-pub const PUSH_ID_PREFIX: &str = "push-";
+pub use proto::envelope::PUSH_ID_PREFIX;
 
 pub fn now_ms() -> u64 {
     SystemTime::now()
@@ -39,6 +39,10 @@ pub trait Handler {
         ep: &EpId,
         req: EpRequest,
     ) -> impl std::future::Future<Output = EpReply> + Send;
+
+    fn tenant_of(&self, _ep: &EpId) -> impl std::future::Future<Output = Option<String>> + Send {
+        async { None }
+    }
 }
 
 #[derive(Debug, Clone, PartialEq)]

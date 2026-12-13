@@ -1,8 +1,9 @@
+use crate::push::Registry;
 use crate::regional::RegionalClient;
 use crate::register::RegisterHandler;
 use crate::server::router;
 use crate::session::{Handler, MODULE};
-use crate::ws::ep_router;
+use crate::ws::ep_router_with;
 use axum::Router;
 use common::serve::serve_tls;
 use std::sync::Arc;
@@ -17,7 +18,15 @@ where
     R: RegionalClient + Send + Sync + 'static,
     H: Handler + Send + Sync + 'static,
 {
-    router(reg).merge(ep_router(handler))
+    app_with(reg, handler, Registry::default())
+}
+
+pub fn app_with<R, H>(reg: Arc<RegisterHandler<R>>, handler: Arc<H>, registry: Registry) -> Router
+where
+    R: RegionalClient + Send + Sync + 'static,
+    H: Handler + Send + Sync + 'static,
+{
+    router(reg).merge(ep_router_with(handler, registry))
 }
 
 pub async fn serve(

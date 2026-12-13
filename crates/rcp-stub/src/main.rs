@@ -1,21 +1,32 @@
+use common::client::HttpClient;
 use common::config::Settings;
 use common::metrics;
-use common::pki::{acceptor, CA_CERT, CLIENTS_CA, REGIONAL_CERT, REGIONAL_KEY};
+use common::pki::{
+    acceptor, read, CA_CERT, CLIENTS_CA, EPM_NAME, POLICY_PUB, POLICY_SEED, REGIONAL_CERT,
+    REGIONAL_KEY,
+};
+use common::policy::from_settings;
 use common::serve::{serve_tls, HANDSHAKE_TIMEOUT};
+use common::{sign, tls};
 use rcp_stub::api::{router, App};
 use rcp_stub::ca::TestCa;
-use rcp_stub::control::NullControl;
+use rcp_stub::control::ControlSender;
+use rcp_stub::policy::{PolicyAuthor, FIRST_VER};
 use rcp_stub::registrar::Registrar;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const DEFAULT_CONFIG: &str = "config/lab-1k.toml";
 const CA_NAME: &str = "1dome lab test ca";
 const BIND_IP: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const POLICY_VER: u64 = 0;
 const MODULE: &str = "rcp-stub";
+const CONTROL_WAIT: Duration = Duration::from_secs(5);
+const CONTROL_RETRY: Duration = Duration::from_secs(1);
+const MS_PER_S: u64 = 1000;
+const POLICY_TEMPLATE_TENANT: &str = "";
 
 fn clock() -> u64 {
     SystemTime::now()
@@ -34,8 +45,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ca = TestCa::new(CA_NAME, cfg.cert.life_s)?;
     std::fs::write(dir.join(CLIENTS_CA), ca.ca_pem())?;
     metrics::install(SocketAddr::from((BIND_IP, cfg.ports.metrics_rcp)))?;
-    let reg = Registrar::new(ca, NullControl, POLICY_VER);
-    let app = router(Arc::new(App { reg, clock }));
+    let seed = sign::load_or_create(&dir.join(POLICY_SEED))?;
+    let author = PolicyAuthor::new(seed, from_settings(&cfg, POLICY_TEMPLATE_TENANT, FIRST_VER));
+    std::fs::write(dir.join(POLICY_PUB), author.public_hex())?;
+    let ca_pem = read(dir, CA_CERT)?;
+    let pair = (read(dir, REGIONAL_CERT)?, read(dir, REGIONAL_KEY)?);
+    let to_cell = tls::client_config(&ca_pem, Some((&pair.0, &pair.1)))?;
+    let cell = SocketAddr::from((BIND_IP, cfg.ports.cell_control));
+    let client = HttpClient::tls(cell, to_cell, EPM_NAME, CONTROL_WAIT)?;
+    let control = ControlSender::start(client, CONTROL_RETRY, clock() * MS_PER_S);
+    let reg = Registrar::new(ca, control, POLICY_VER);
+    let app = router(Arc::new(App { reg, author, clock }));
     let addr = SocketAddr::from((BIND_IP, cfg.ports.rcp_stub));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     println!("rcp-stub listening on {addr} (mutual TLS)");

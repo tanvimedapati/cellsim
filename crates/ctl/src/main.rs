@@ -3,15 +3,18 @@ use common::config::Settings;
 use common::pki::{read, CA_CERT, CELL_CERT, CELL_KEY, REGIONAL_NAME};
 use common::tls;
 use ctl::certs;
-use proto::admin::{TokenReply, TokenReq};
+use proto::admin::{PolicyChange, TokenReply, TokenReq};
+use proto::policy::{AuthRules, SignedBundle};
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 const WAIT: Duration = Duration::from_secs(5);
 const TOKENS_PATH: &str = "/rcp/v1/tokens";
+const POLICY_PATH: &str = "/rcp/v1/policy";
+const ENDPOINTS_PATH: &str = "/rcp/v1/endpoints";
 const USAGE: &str =
-    "usage:\n  ctl certs <config>\n  ctl token <config> <tenant> <group> <count> <ttl_s>";
+    "usage:\n  ctl certs <config>\n  ctl token <config> <tenant> <group> <count> <ttl_s>\n  ctl policy <config> <tenant> <auth_interval_s>\n  ctl suspend|resume <config> <ep_id>...\n  ctl run <config> steady|register|all <out_dir>";
 
 type Fail = Box<dyn std::error::Error>;
 
@@ -19,16 +22,26 @@ fn tls_dir(cfg: &Settings) -> PathBuf {
     PathBuf::from(&cfg.tls.dir)
 }
 
-async fn tokens(cfg: &Settings, rest: &[String]) -> Result<(), Fail> {
-    let [tenant, group, count, ttl] = rest else {
-        return Err(USAGE.into());
-    };
+fn regional(cfg: &Settings) -> Result<HttpClient, Fail> {
     let dir = tls_dir(cfg);
     let ca = read(&dir, CA_CERT)?;
     let (cert, key) = (read(&dir, CELL_CERT)?, read(&dir, CELL_KEY)?);
     let tls_cfg = tls::client_config(&ca, Some((&cert, &key)))?;
     let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, cfg.ports.rcp_stub));
-    let http = HttpClient::tls(addr, tls_cfg, REGIONAL_NAME, WAIT)?;
+    Ok(HttpClient::tls(addr, tls_cfg, REGIONAL_NAME, WAIT)?)
+}
+
+fn now_ms() -> u128 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_millis())
+}
+
+async fn tokens(cfg: &Settings, rest: &[String]) -> Result<(), Fail> {
+    let [tenant, group, count, ttl] = rest else {
+        return Err(USAGE.into());
+    };
+    let http = regional(cfg)?;
     let req = TokenReq {
         tenant: tenant.clone(),
         group: group.clone(),
@@ -42,6 +55,91 @@ async fn tokens(cfg: &Settings, rest: &[String]) -> Result<(), Fail> {
     for t in reply.tokens {
         println!("{t}");
     }
+    Ok(())
+}
+
+async fn policy(cfg: &Settings, rest: &[String]) -> Result<(), Fail> {
+    let [tenant, interval] = rest else {
+        return Err(USAGE.into());
+    };
+    let change = PolicyChange {
+        auth: Some(AuthRules {
+            interval_s: interval.parse()?,
+            max_failures: cfg.auth.max_failures,
+            lockout_s: cfg.auth.lockout_s,
+        }),
+        ..PolicyChange::default()
+    };
+    let http = regional(cfg)?;
+    let sent = now_ms();
+    let raw = http
+        .put(
+            &format!("{POLICY_PATH}/{tenant}"),
+            serde_json::to_vec(&change)?,
+        )
+        .await?;
+    let done = now_ms();
+    if raw.status != 200 {
+        return Err(format!("policy change answered {}", raw.status).into());
+    }
+    let signed: SignedBundle = serde_json::from_slice(&raw.body)?;
+    println!(
+        "policy {} version {} sent at {sent} ms, answered at {done} ms",
+        tenant, signed.ver
+    );
+    Ok(())
+}
+
+async fn run(cfg: &Settings, rest: &[String]) -> Result<(), Fail> {
+    let [what, out] = rest else {
+        return Err(USAGE.into());
+    };
+    let out = Path::new(out);
+    common::metrics::install(SocketAddr::from(([0, 0, 0, 0], cfg.ports.metrics_sim)))?;
+    let mut results = Vec::new();
+    if what == "steady" || what == "all" {
+        results.extend(scenarios::run::steady(cfg, out).await?);
+    }
+    if what == "register" || what == "all" {
+        results.push(scenarios::run::register(cfg, out).await?);
+    }
+    if results.is_empty() {
+        return Err(USAGE.into());
+    }
+    for r in &results {
+        println!("{}", r.line());
+    }
+    if results.iter().all(|r| r.pass) {
+        println!("all {} checks passed", results.len());
+        Ok(())
+    } else {
+        let failed = results.iter().filter(|r| !r.pass).count();
+        Err(format!("{failed} of {} checks failed", results.len()).into())
+    }
+}
+
+async fn status(cfg: &Settings, action: &str, eps: &[String]) -> Result<(), Fail> {
+    if eps.is_empty() {
+        return Err(USAGE.into());
+    }
+    let http = regional(cfg)?;
+    let sent = now_ms();
+    let mut done = 0;
+    for ep in eps {
+        let raw = http
+            .post(&format!("{ENDPOINTS_PATH}/{ep}/{action}"), Vec::new())
+            .await?;
+        if raw.status == 200 {
+            done += 1;
+        } else {
+            println!("{ep}: answered {}", raw.status);
+        }
+    }
+    println!(
+        "{action} {done} of {} endpoints, sent at {sent} ms, answered at {} ms",
+        eps.len(),
+        now_ms()
+    );
     Ok(())
 }
 
@@ -59,6 +157,9 @@ async fn main() -> Result<(), Fail> {
             Ok(())
         }
         "token" => tokens(&cfg, &args[2..]).await,
+        "policy" => policy(&cfg, &args[2..]).await,
+        "run" => run(&cfg, &args[2..]).await,
+        "suspend" | "resume" => status(&cfg, cmd, &args[2..]).await,
         _ => Err(USAGE.into()),
     }
 }

@@ -1,6 +1,7 @@
 use futures_util::{SinkExt, StreamExt};
-use proto::envelope::Envelope;
-use proto::ep::{EpReply, EpRequest};
+use proto::envelope::{Envelope, PUSH_ID_PREFIX as PUSH};
+use proto::ep::{EpPush, EpReply, EpRequest};
+use std::collections::VecDeque;
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -31,6 +32,7 @@ pub enum LinkError {
 pub struct Link {
     ws: WebSocketStream<TlsStream<TcpStream>>,
     next: u64,
+    pushes: VecDeque<EpPush>,
 }
 
 pub fn now_ms() -> u64 {
@@ -60,7 +62,11 @@ impl Link {
             let (ws, _) = tokio_tungstenite::client_async(url, tls)
                 .await
                 .map_err(|e| LinkError::Connect(e.to_string()))?;
-            Ok(Self { ws, next: 0 })
+            Ok(Self {
+                ws,
+                next: 0,
+                pushes: VecDeque::new(),
+            })
         };
         tokio::time::timeout(wait, attempt)
             .await
@@ -81,16 +87,49 @@ impl Link {
             .map_err(|_| LinkError::Timeout)?
     }
 
+    fn stash(&mut self, text: &str) -> Result<Option<Envelope<EpReply>>, LinkError> {
+        let head: Envelope<serde_json::Value> =
+            serde_json::from_str(text).map_err(|e| LinkError::Bad(e.to_string()))?;
+        if head.id.starts_with(PUSH) {
+            let push: Envelope<EpPush> =
+                serde_json::from_str(text).map_err(|e| LinkError::Bad(e.to_string()))?;
+            self.pushes.push_back(push.msg);
+            return Ok(None);
+        }
+        let reply = serde_json::from_str(text).map_err(|e| LinkError::Bad(e.to_string()))?;
+        Ok(Some(reply))
+    }
+
+    pub fn take_push(&mut self) -> Option<EpPush> {
+        self.pushes.pop_front()
+    }
+
+    pub async fn next_push(&mut self) -> Result<EpPush, LinkError> {
+        loop {
+            if let Some(p) = self.pushes.pop_front() {
+                return Ok(p);
+            }
+            match self.ws.next().await {
+                None | Some(Ok(Message::Close(_))) => return Err(LinkError::Closed),
+                Some(Err(e)) => return Err(LinkError::Bad(e.to_string())),
+                Some(Ok(Message::Text(t))) => {
+                    self.stash(t.as_str())?;
+                }
+                Some(Ok(_)) => {}
+            }
+        }
+    }
+
     async fn reply_to(&mut self, id: &str) -> Result<EpReply, LinkError> {
         loop {
             match self.ws.next().await {
                 None | Some(Ok(Message::Close(_))) => return Err(LinkError::Closed),
                 Some(Err(e)) => return Err(LinkError::Bad(e.to_string())),
                 Some(Ok(Message::Text(t))) => {
-                    let env: Envelope<EpReply> = serde_json::from_str(t.as_str())
-                        .map_err(|e| LinkError::Bad(e.to_string()))?;
-                    if env.id == id {
-                        return Ok(env.msg);
+                    if let Some(env) = self.stash(t.as_str())? {
+                        if env.id == id {
+                            return Ok(env.msg);
+                        }
                     }
                 }
                 Some(Ok(_)) => {}

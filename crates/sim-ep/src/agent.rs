@@ -1,5 +1,6 @@
 use crate::keyring::KeyRing;
-use crate::link::{Link, LinkError};
+use crate::link::{now_ms, Link, LinkError};
+use crate::policy::LocalPolicy;
 use crate::recorder::{self, Recorder};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -7,9 +8,11 @@ use common::metrics::{result_of, Dir, Meter};
 use eki_stub::source::KEY_LEN;
 use eki_stub::wrap::KeyWrapper;
 use hmac::{Hmac, Mac};
-use proto::ep::{EpReply, EpRequest, KeysetReason};
+use proto::ep::{EpPush, EpReply, EpRequest, KeysetReason};
 use proto::error::ErrorCode;
 use sha2::Sha256;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
@@ -38,6 +41,11 @@ pub struct Stats {
     pub keysets: u64,
     pub pings: u64,
     pub out_of_keys: u64,
+    pub policy_acks: u64,
+    pub policy_rejected: u64,
+    pub last_ack_ms: Option<u64>,
+    pub last_acked_ver: u64,
+    pub suspended_at_ms: Option<u64>,
     pub took: Vec<Duration>,
     pub last_keys_left: Option<u32>,
     pub last_error: Option<String>,
@@ -55,6 +63,7 @@ pub struct Settings {
     pub threshold: u32,
     pub step_wait: Duration,
     pub auth_every: Option<Duration>,
+    pub policy_pub: String,
 }
 
 pub struct Agent {
@@ -65,7 +74,12 @@ pub struct Agent {
     last_answer: Option<EpRequest>,
     auth_every: Duration,
     ping_every: Duration,
-    policy_ver: u64,
+    policy: LocalPolicy,
+    server_ver: u64,
+    tried_ver: u64,
+    suspended: bool,
+    pub on_ack: Option<Arc<AtomicU64>>,
+    pub on_suspend: Option<Arc<AtomicU64>>,
     pub stats: Stats,
     pub rec: Recorder,
 }
@@ -90,6 +104,7 @@ fn refused(r: EpReply) -> AgentError {
 
 impl Agent {
     pub fn new(cfg: Settings, link: Link) -> Self {
+        let cfg_pub = cfg.policy_pub.clone();
         Self {
             ring: KeyRing::new(cfg.threshold),
             auth_every: cfg.auth_every.unwrap_or_default(),
@@ -98,7 +113,12 @@ impl Agent {
             held: None,
             last_answer: None,
             ping_every: Duration::ZERO,
-            policy_ver: 0,
+            policy: LocalPolicy::new(cfg_pub),
+            server_ver: 0,
+            tried_ver: 0,
+            suspended: false,
+            on_ack: None,
+            on_suspend: None,
             stats: Stats::default(),
             rec: Recorder::default(),
         }
@@ -124,7 +144,7 @@ impl Agent {
     pub async fn hello(&mut self) -> Result<(), AgentError> {
         let req = EpRequest::Hello {
             agent_ver: AGENT_VER.into(),
-            policy_ver: self.policy_ver,
+            policy_ver: self.policy.ver(),
             set_id: self.held.as_ref().map(|h| h.0.clone()),
             keys_left: self.ring.left(),
         };
@@ -135,7 +155,7 @@ impl Agent {
                 keepalive_s,
                 ..
             } => {
-                self.policy_ver = policy_ver;
+                self.server_ver = policy_ver;
                 self.ping_every = Duration::from_secs(keepalive_s);
                 if self.cfg.auth_every.is_none() {
                     self.auth_every = Duration::from_secs(auth_interval_s);
@@ -146,14 +166,101 @@ impl Agent {
         }
     }
 
+    pub fn suspended(&self) -> bool {
+        self.suspended
+    }
+
+    pub fn policy_ver(&self) -> u64 {
+        self.policy.ver()
+    }
+
+    async fn acknowledge(&mut self, ver: u64) -> Result<(), AgentError> {
+        match self
+            .ask(recorder::POLICY_ACK, EpRequest::PolicyAck { ver })
+            .await?
+        {
+            EpReply::StatusOk => {
+                self.stats.policy_acks += 1;
+                self.stats.last_ack_ms = Some(now_ms());
+                self.stats.last_acked_ver = ver;
+                if let Some(c) = &self.on_ack {
+                    c.fetch_add(1, Ordering::Relaxed);
+                }
+                Ok(())
+            }
+            other => Err(refused(other)),
+        }
+    }
+
+    async fn sync_policy(&mut self, ver: u64) -> Result<(), AgentError> {
+        if ver <= self.policy.ver() {
+            return self.acknowledge(self.policy.ver()).await;
+        }
+        let req = EpRequest::PolicyGet {
+            have_ver: self.policy.ver(),
+        };
+        match self.ask(recorder::POLICY_GET, req).await? {
+            EpReply::PolicyBundle { ver, body, sig } => match self.policy.apply(ver, &body, &sig) {
+                Ok(()) => {
+                    self.adopt();
+                    self.acknowledge(ver).await
+                }
+                Err(_) => {
+                    self.stats.policy_rejected += 1;
+                    Ok(())
+                }
+            },
+            EpReply::NotModified => Ok(()),
+            other => Err(refused(other)),
+        }
+    }
+
+    fn adopt(&mut self) {
+        let Some(b) = self.policy.bundle() else {
+            return;
+        };
+        if self.cfg.auth_every.is_none() {
+            self.auth_every = Duration::from_secs(b.auth.interval_s);
+        }
+        self.ping_every = Duration::from_secs(b.keepalive_s);
+    }
+
+    async fn catch_up(&mut self) {
+        let want = self.server_ver;
+        if want > self.policy.ver() && want > self.tried_ver {
+            self.tried_ver = want;
+            let _ = self.sync_policy(want).await;
+        }
+    }
+
+    async fn on_push(&mut self, push: EpPush) -> Result<(), AgentError> {
+        match push {
+            EpPush::PolicyUpdate { ver } => {
+                let _ = self.sync_policy(ver).await;
+                Ok(())
+            }
+            EpPush::Suspend { .. } => {
+                self.stats.suspended_at_ms = Some(now_ms());
+                self.suspended = true;
+                if let Some(c) = &self.on_suspend {
+                    c.fetch_add(1, Ordering::Relaxed);
+                }
+                let _ = self.ask(recorder::SUSPEND_ACK, EpRequest::SuspendAck).await;
+                Ok(())
+            }
+            EpPush::Reauth { .. } => Ok(()),
+        }
+    }
+
     pub async fn ping(&mut self) -> Result<(), AgentError> {
         let req = EpRequest::Ping {
             tunnels: 0,
-            policy_ver: self.policy_ver,
+            policy_ver: self.policy.ver(),
         };
         match self.ask(recorder::PING, req).await? {
-            EpReply::Pong { .. } => {
+            EpReply::Pong { policy_ver } => {
                 self.stats.pings += 1;
+                self.server_ver = policy_ver;
                 Ok(())
             }
             other => Err(refused(other)),
@@ -243,6 +350,32 @@ impl Agent {
         }
     }
 
+    pub async fn answer_twice(
+        &mut self,
+        other: &mut Link,
+    ) -> Result<(EpReply, EpReply), AgentError> {
+        if let Some(reason) = self.ring.reason(now_s()) {
+            self.keyset(reason).await?;
+        }
+        let nonce = self.challenge().await?;
+        let raw = STANDARD
+            .decode(&nonce)
+            .map_err(|_| AgentError::Unexpected("nonce".into()))?;
+        let a = self
+            .ring
+            .answer(now_s(), &raw, &self.cfg.ep_id)
+            .ok_or(AgentError::NoKey)?;
+        let req = EpRequest::AuthAnswer {
+            nonce,
+            set_id: a.set_id,
+            idx: a.idx,
+            mac: a.mac,
+        };
+        let wait = self.cfg.step_wait;
+        let (x, y) = tokio::join!(self.link.ask(req.clone(), wait), other.ask(req, wait));
+        Ok((x?, y?))
+    }
+
     pub async fn resend_last(&mut self) -> Result<EpReply, AgentError> {
         let req = self.last_answer.clone().ok_or(AgentError::NoKey)?;
         Ok(self.link.ask(req, self.cfg.step_wait).await?)
@@ -289,11 +422,18 @@ impl Agent {
         mut tick: impl FnMut(&Stats),
     ) -> Result<(), AgentError> {
         self.hello().await?;
+        self.catch_up().await;
         let start = tokio::time::Instant::now();
         let mut next_auth = start;
         let mut next_ping = start + self.ping_every;
         let mut left = rounds;
-        while left > 0 {
+        while left > 0 && !self.suspended {
+            while let Some(p) = self.link.take_push() {
+                self.on_push(p).await?;
+            }
+            if self.suspended {
+                break;
+            }
             let wake = if self.ping_every.is_zero() {
                 next_auth
             } else {
@@ -302,7 +442,14 @@ impl Agent {
             if until.is_some_and(|u| wake >= u) {
                 break;
             }
-            tokio::time::sleep_until(wake).await;
+            let pushed = tokio::select! {
+                _ = tokio::time::sleep_until(wake) => None,
+                p = self.link.next_push() => Some(p?),
+            };
+            if let Some(p) = pushed {
+                self.on_push(p).await?;
+                continue;
+            }
             let now = tokio::time::Instant::now();
             if now >= next_auth {
                 let _ = self.auth_once().await;
@@ -312,6 +459,7 @@ impl Agent {
             }
             if !self.ping_every.is_zero() && now >= next_ping {
                 let _ = self.ping().await;
+                self.catch_up().await;
                 next_ping += self.ping_every;
             }
         }

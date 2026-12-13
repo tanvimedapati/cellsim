@@ -7,7 +7,7 @@ use eki_stub::seed;
 use eki_stub::source::{KeySource, SeedSource, EP_ROLE};
 use proto::ep::{Device, EpReply, RegisterReply, RegisterRequest};
 use sim_ep::agent::{Agent, Settings as AgentSettings};
-use sim_ep::fleet::{self, Live, Plan};
+use sim_ep::fleet::{self, Live};
 use sim_ep::identity::new_identity;
 use sim_ep::link::Link;
 use std::net::{SocketAddr, ToSocketAddrs};
@@ -19,7 +19,6 @@ use std::time::Duration;
 const WAIT: Duration = Duration::from_secs(10);
 const REGISTER_PATH: &str = "/v1/register";
 const OS: &str = "linux";
-const FLEET_DIR: &str = "fleet";
 const PERCENT_F: f64 = 100.0;
 const AGENT_VER: &str = "sim-0.1";
 const P50: f64 = 50.0;
@@ -70,21 +69,14 @@ async fn fleet(a: &[String]) -> Result<(), Fail> {
         .map(String::from)
         .collect();
     metrics::install(SocketAddr::from((METRICS_IP, cfg.ports.metrics_sim)))?;
-    let data = Path::new(&cfg.run.data_dir);
-    let plan = Arc::new(Plan {
-        count,
-        dir: data.join(FLEET_DIR),
+    let plan = Arc::new(fleet::plan_from_config(
+        &cfg,
         addr,
-        ca: read(Path::new(&cfg.tls.dir), CA_CERT)?,
         tokens,
-        seed: seed::load_or_create(data)?,
-        threshold: cfg.keys.threshold,
-        step_wait: WAIT,
-        auth_every: every.map(Duration::from_secs),
-        run_for: Duration::from_secs(secs.parse()?),
-        ramp_per_s: cfg.fleet.ramp_per_s,
-        start_delay_max: Duration::from_secs(cfg.fleet.start_delay_max_s),
-    });
+        count,
+        Duration::from_secs(secs.parse()?),
+        every.map(Duration::from_secs),
+    )?);
     let live = Arc::new(Live::default());
     let watcher = tokio::spawn(watch(live.clone(), plan.run_for));
     let res = fleet::run(plan, live).await;
@@ -93,6 +85,15 @@ async fn fleet(a: &[String]) -> Result<(), Fail> {
     println!(
         "done: {} endpoints, {} registered, {} reused, {} dead",
         res.endpoints, res.registered, res.reused, res.dead
+    );
+    println!(
+        "policy acks {} rejected {} last ack {:?} ms; suspended {} refused on reconnect {} last suspend {:?} ms",
+        res.policy_acks,
+        res.policy_rejected,
+        res.last_ack_ms,
+        res.suspended,
+        res.refused_after,
+        res.last_suspended_ms
     );
     println!(
         "auth ok {} failed {} error rate {:.4}% out of keys {} keysets {}",
@@ -124,11 +125,17 @@ async fn watch(live: Arc<Live>, run_for: Duration) {
             live.connected.load(Ordering::Relaxed),
             live.dead.load(Ordering::Relaxed),
         );
+        let (a, p) = (
+            live.acked.load(Ordering::Relaxed),
+            live.suspended.load(Ordering::Relaxed),
+        );
+        meter.endpoints("policy_acked", a as f64);
+        meter.endpoints("suspended", p as f64);
         meter.endpoints("started", s as f64);
         meter.endpoints("connected", c as f64);
         meter.endpoints("dead", d as f64);
         println!(
-            "{:>5}s of {}s: started {s} connected {c} dead {d}",
+            "{:>5}s of {}s: started {s} connected {c} dead {d} acked {a} suspended {p}",
             began.elapsed().as_secs(),
             run_for.as_secs()
         );
@@ -173,6 +180,7 @@ async fn single(a: &[String]) -> Result<(), Fail> {
         threshold: cfg.keys.threshold,
         step_wait: WAIT,
         auth_every: every.map(Duration::from_secs),
+        policy_pub: fleet::policy_pub(&cfg),
     };
     let mut agent = Agent::new(settings, link);
     agent

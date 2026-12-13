@@ -11,8 +11,10 @@ axum.workspace = true
 bytes.workspace = true
 serde_json.workspace = true
 tokio.workspace = true
+redis.workspace = true
+serde.workspace = true
 
 [dev-dependencies]
+rcp-stub.workspace = true
 rcgen.workspace = true
 tokio-rustls.workspace = true
-serde.workspace = true

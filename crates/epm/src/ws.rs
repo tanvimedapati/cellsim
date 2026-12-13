@@ -1,3 +1,4 @@
+use crate::push::Registry;
 use crate::server::Failure;
 use crate::session::{Handler, Out, Session, MODULE};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
@@ -7,7 +8,7 @@ use axum::routing::get;
 use axum::Router;
 use common::ids::EpId;
 use common::metrics::{Dir, Meter};
-use proto::ep::{EpReply, EpRequest};
+use proto::ep::{EpPush, EpReply, EpRequest};
 use proto::error::{ErrorCode, ErrorReply};
 use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
@@ -15,6 +16,7 @@ use tokio::sync::mpsc;
 
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 const QUEUE: usize = 32;
+const SUSPEND_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 const OPEN: &str = "ws.open";
 static LIVE: AtomicI64 = AtomicI64::new(0);
 
@@ -28,16 +30,32 @@ impl<H: Handler + Send + Sync> Handler for Arc<H> {
     ) -> impl std::future::Future<Output = EpReply> + Send {
         self.as_ref().handle(ep, req)
     }
+
+    fn tenant_of(&self, ep: &EpId) -> impl std::future::Future<Output = Option<String>> + Send {
+        self.as_ref().tenant_of(ep)
+    }
+}
+
+struct Hub<H> {
+    handler: Arc<H>,
+    registry: Registry,
 }
 
 pub fn ep_router<H: Handler + Send + Sync + 'static>(handler: Arc<H>) -> Router {
+    ep_router_with(handler, Registry::default())
+}
+
+pub fn ep_router_with<H: Handler + Send + Sync + 'static>(
+    handler: Arc<H>,
+    registry: Registry,
+) -> Router {
     Router::new()
         .route("/v1/ep", get(upgrade::<H>))
-        .with_state(handler)
+        .with_state(Arc::new(Hub { handler, registry }))
 }
 
 async fn upgrade<H: Handler + Send + Sync + 'static>(
-    State(h): State<Arc<H>>,
+    State(hub): State<Arc<Hub<H>>>,
     Extension(peer): Extension<Peer>,
     ws: WebSocketUpgrade,
 ) -> Response {
@@ -50,7 +68,7 @@ async fn upgrade<H: Handler + Send + Sync + 'static>(
     };
     meter.request(OPEN, Dir::Reply, common::metrics::OK);
     ws.max_message_size(MAX_FRAME_BYTES)
-        .on_upgrade(move |socket| pump(socket, ep, h))
+        .on_upgrade(move |socket| pump(socket, ep, hub))
 }
 
 fn text_of<T: serde::Serialize>(msg: &T) -> Option<Message> {
@@ -64,19 +82,41 @@ fn track(step: i64) {
     Meter::new(MODULE).connections(now as f64);
 }
 
-async fn pump<H: Handler + Send + Sync + 'static>(socket: WebSocket, ep: EpId, h: Arc<H>) {
+async fn pump<H: Handler + Send + Sync + 'static>(socket: WebSocket, ep: EpId, hub: Arc<Hub<H>>) {
     track(1);
-    drive(socket, ep, h).await;
+    let (push_tx, push_rx) = mpsc::channel(QUEUE);
+    let attached = hub
+        .handler
+        .tenant_of(&ep)
+        .await
+        .map(|t| hub.registry.attach(ep.as_str(), &t, push_tx.clone()));
+    drive(socket, ep.clone(), hub.handler.clone(), push_rx).await;
+    if let Some(token) = attached {
+        hub.registry.detach(ep.as_str(), token);
+    }
+    drop(push_tx);
     track(-1);
 }
 
-async fn drive<H: Handler + Send + Sync + 'static>(mut socket: WebSocket, ep: EpId, h: Arc<H>) {
+async fn drive<H: Handler + Send + Sync + 'static>(
+    mut socket: WebSocket,
+    ep: EpId,
+    h: Arc<H>,
+    push_rx: mpsc::Receiver<EpPush>,
+) {
     let (in_tx, in_rx) = mpsc::channel::<String>(QUEUE);
     let (out_tx, mut out_rx) = mpsc::channel::<Out>(QUEUE);
-    let (_push_tx, push_rx) = mpsc::channel(QUEUE);
     let session = tokio::spawn(Session::new(ep, h, push_rx).run(in_rx, out_tx));
+    let mut closing: Option<tokio::time::Instant> = None;
     loop {
+        let grace = async {
+            match closing {
+                Some(at) => tokio::time::sleep_until(at).await,
+                None => std::future::pending().await,
+            }
+        };
         tokio::select! {
+            _ = grace => break,
             frame = socket.recv() => match frame {
                 Some(Ok(Message::Text(t))) => {
                     if in_tx.send(t.as_str().to_string()).await.is_err() {
@@ -87,13 +127,22 @@ async fn drive<H: Handler + Send + Sync + 'static>(mut socket: WebSocket, ep: Ep
                 Some(Ok(_)) => {}
             },
             out = out_rx.recv() => {
+                let mut last = false;
                 let msg = match out {
-                    Some(Out::Reply(r)) => text_of(&r),
-                    Some(Out::Push(p)) => text_of(&p),
+                    Some(Out::Reply(r)) => {
+                        last = closing.is_some() && r.msg == EpReply::StatusOk;
+                        text_of(&r)
+                    }
+                    Some(Out::Push(p)) => {
+                        if matches!(p.msg, EpPush::Suspend { .. }) {
+                            closing = Some(tokio::time::Instant::now() + SUSPEND_GRACE);
+                        }
+                        text_of(&p)
+                    }
                     None => break,
                 };
                 let Some(msg) = msg else { continue };
-                if socket.send(msg).await.is_err() {
+                if socket.send(msg).await.is_err() || last {
                     break;
                 }
             }
@@ -114,12 +163,17 @@ mod tests {
     use tokio_tungstenite::tungstenite::Error as WsError;
     use tokio_tungstenite::tungstenite::Message as Wire;
 
+    const CLOSE_WAIT: Duration = Duration::from_secs(6);
     const WAIT: Duration = Duration::from_secs(2);
     const PING: &str = r#"{"v":1,"t":"ping","id":"a1","ts":1,"b":{"tunnels":0,"policy_ver":7}}"#;
 
     struct Echo;
 
     impl Handler for Echo {
+        async fn tenant_of(&self, _ep: &EpId) -> Option<String> {
+            Some("T1".into())
+        }
+
         async fn handle(&self, _ep: &EpId, req: EpRequest) -> EpReply {
             match req {
                 EpRequest::Ping { policy_ver, .. } => EpReply::Pong { policy_ver },
@@ -133,8 +187,12 @@ mod tests {
     }
 
     async fn serve(h: Arc<Echo>, who: Option<&str>) -> SocketAddr {
+        serve_with(h, who, Registry::default()).await
+    }
+
+    async fn serve_with(h: Arc<Echo>, who: Option<&str>, registry: Registry) -> SocketAddr {
         let peer = Peer(who.map(EpId::new));
-        let app = ep_router(h).layer(Extension(peer));
+        let app = ep_router_with(h, registry).layer(Extension(peer));
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let addr = listener.local_addr().unwrap();
         tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
@@ -158,6 +216,82 @@ mod tests {
             }
             assert!(m.is_some(), "connection closed");
         }
+    }
+
+    async fn held(r: &Registry, ep: &str) {
+        for _ in 0..100 {
+            if r.holds(ep) {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("session not registered");
+    }
+
+    async fn ended(c: &mut Client) -> bool {
+        loop {
+            match tokio::time::timeout(CLOSE_WAIT, c.next()).await {
+                Err(_) => return false,
+                Ok(None) | Ok(Some(Err(_))) | Ok(Some(Ok(Wire::Close(_)))) => return true,
+                Ok(Some(Ok(_))) => {}
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn pushed() {
+        let reg = Registry::default();
+        let addr = serve_with(Arc::new(Echo), Some("ep-1"), reg.clone()).await;
+        let mut c = dial(addr).await.unwrap();
+        held(&reg, "ep-1").await;
+        assert_eq!(
+            reg.push_tenant("T1", &EpPush::PolicyUpdate { ver: 8 }).sent,
+            1
+        );
+        let got = next_text(&mut c).await;
+        assert!(got.contains(r#""t":"policy.update""#), "{got}");
+        assert!(got.contains(r#""ver":8"#), "{got}");
+    }
+
+    #[tokio::test]
+    async fn dropped() {
+        let reg = Registry::default();
+        let addr = serve_with(Arc::new(Echo), Some("ep-1"), reg.clone()).await;
+        let c = dial(addr).await.unwrap();
+        held(&reg, "ep-1").await;
+        drop(c);
+        for _ in 0..100 {
+            if !reg.holds("ep-1") {
+                return;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        panic!("session stayed registered");
+    }
+
+    #[tokio::test]
+    async fn cut_after_ack() {
+        let reg = Registry::default();
+        let addr = serve_with(Arc::new(Echo), Some("ep-1"), reg.clone()).await;
+        let mut c = dial(addr).await.unwrap();
+        held(&reg, "ep-1").await;
+        assert!(reg.push_ep("ep-1", EpPush::Suspend { reason: "x".into() }));
+        assert!(next_text(&mut c).await.contains(r#""t":"suspend""#));
+        let ack = r#"{"v":1,"t":"suspend.ack","id":"s1","ts":1}"#;
+        c.send(Wire::Text(ack.into())).await.unwrap();
+        assert!(next_text(&mut c).await.contains(r#""id":"s1""#));
+        assert!(ended(&mut c).await);
+    }
+
+    #[tokio::test]
+    async fn cut_without_ack() {
+        let reg = Registry::default();
+        let addr = serve_with(Arc::new(Echo), Some("ep-1"), reg.clone()).await;
+        let mut c = dial(addr).await.unwrap();
+        held(&reg, "ep-1").await;
+        reg.push_ep("ep-1", EpPush::Suspend { reason: "x".into() });
+        assert!(next_text(&mut c).await.contains(r#""t":"suspend""#));
+        assert!(ended(&mut c).await);
     }
 
     #[tokio::test]

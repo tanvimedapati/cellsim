@@ -1,7 +1,10 @@
 pub mod agent;
+pub mod burst;
 pub mod fleet;
 pub mod identity;
 pub mod keyring;
 pub mod link;
+pub mod policy;
 pub mod recorder;
+pub mod replay;
 pub mod store;

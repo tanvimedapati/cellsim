@@ -9,6 +9,9 @@ pub const KEYSET: &str = "keyset.get";
 pub const AUTH_START: &str = "auth.start";
 pub const AUTH_ANSWER: &str = "auth.answer";
 pub const AUTH: &str = "auth";
+pub const POLICY_GET: &str = "policy.get";
+pub const POLICY_ACK: &str = "policy.ack";
+pub const SUSPEND_ACK: &str = "suspend.ack";
 
 pub const P50: f64 = 50.0;
 pub const P95: f64 = 95.0;

@@ -1,5 +1,18 @@
+use crate::policy::{AuthRules, CertRules, Grant, KeyRules, PeerRule};
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+pub struct PolicyChange {
+    pub auth: Option<AuthRules>,
+    pub keys: Option<KeyRules>,
+    pub keepalive_s: Option<u64>,
+    pub cert: Option<CertRules>,
+    pub groups: Option<BTreeMap<String, Vec<String>>>,
+    pub peers: Option<Vec<PeerRule>>,
+    pub cross_tenant: Option<Vec<Grant>>,
+    pub offline_max_s: Option<u64>,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct TenantReq {

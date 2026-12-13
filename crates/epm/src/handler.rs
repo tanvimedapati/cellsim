@@ -5,14 +5,18 @@ use crate::failures::FailureCounter;
 use crate::keysets::KeysetService;
 use crate::ledger::KeyLedger;
 use crate::nonce::NonceStore;
+use crate::push::Acks;
 use crate::regional::RegionalClient;
 use crate::session::Handler;
 use crate::verify::KeyVerifier;
 use common::ids::EpId;
+use common::metrics::Meter;
 use cpol::engine::{decide, Ctx};
+use proto::admin::EndpointStatus;
 use proto::ep::{EpReply, EpRequest};
 use proto::error::{ErrorCode, ErrorReply};
 use proto::policy::{Action, DecideReq, PolicyBundle};
+use std::sync::Arc;
 
 const SESSION_BYTES: usize = 8;
 
@@ -24,6 +28,7 @@ pub struct CellHandler<E, F, N, V, L, B, R> {
     bundles: B,
     clock: fn() -> u64,
     challenge_retry_s: u64,
+    acks: Arc<Acks>,
 }
 
 fn refuse(code: ErrorCode, msg: &str) -> EpReply {
@@ -57,7 +62,12 @@ where
             bundles,
             clock,
             challenge_retry_s,
+            acks: Arc::new(Acks::default()),
         }
+    }
+
+    pub fn acks(&self) -> Arc<Acks> {
+        self.acks.clone()
     }
 
     async fn gate(
@@ -122,6 +132,35 @@ where
             },
             Err(e) => EpReply::Error(e),
         }
+    }
+
+    fn policy_get(&self, rec: &EpRecord, have_ver: u64) -> EpReply {
+        if rec.status == EndpointStatus::Suspended {
+            return refuse(ErrorCode::Suspended, "endpoint is suspended");
+        }
+        let Some(signed) = self.bundles.signed(&rec.tenant) else {
+            return refuse(ErrorCode::PolicyStale, "no signed bundle yet");
+        };
+        if signed.ver <= have_ver {
+            return EpReply::NotModified;
+        }
+        EpReply::PolicyBundle {
+            ver: signed.ver,
+            body: signed.body.clone(),
+            sig: signed.sig.clone(),
+        }
+    }
+
+    async fn policy_ack(&self, ep: &str, rec: &EpRecord, ver: u64) -> EpReply {
+        if rec.status == EndpointStatus::Suspended {
+            return refuse(ErrorCode::Suspended, "endpoint is suspended");
+        }
+        if let Err(e) = self.endpoints.set_policy_acked(ep, ver).await {
+            return refuse(ErrorCode::UpstreamUnavailable, &e.0);
+        }
+        self.acks
+            .record(&Meter::new(crate::session::MODULE), &rec.tenant, ver);
+        EpReply::StatusOk
     }
 
     async fn hello(&self, ep: &str, bundle: &PolicyBundle) -> EpReply {
@@ -194,6 +233,15 @@ where
     B: Bundles + Send + Sync,
     R: RegionalClient + Send + Sync,
 {
+    async fn tenant_of(&self, ep: &EpId) -> Option<String> {
+        self.endpoints
+            .get(ep.as_str())
+            .await
+            .ok()
+            .flatten()
+            .map(|r| r.tenant)
+    }
+
     async fn handle(&self, ep: &EpId, req: EpRequest) -> EpReply {
         let id = ep.as_str();
         let rec = match self.endpoints.get(id).await {
@@ -231,6 +279,9 @@ where
                 None => self.answer(id, &bundle, (&nonce, &set_id, idx, &mac)).await,
             },
             EpRequest::KeysetGet { .. } => self.keyset(id, &rec, &bundle).await,
+            EpRequest::PolicyGet { have_ver } => self.policy_get(&rec, have_ver),
+            EpRequest::PolicyAck { ver } => self.policy_ack(id, &rec, ver).await,
+            EpRequest::SuspendAck => EpReply::StatusOk,
             _ => refuse(ErrorCode::UpstreamUnavailable, "not built yet"),
         }
     }
@@ -338,12 +389,6 @@ mod tests {
                 reply.keys_wrapped_cell = "00ff".into();
             }
             Ok(reply)
-        }
-    }
-
-    impl Bundles for Arc<MemBundles> {
-        fn get(&self, tenant: &str) -> Option<Arc<PolicyBundle>> {
-            self.as_ref().get(tenant)
         }
     }
 
@@ -859,6 +904,101 @@ mod tests {
                 .await
                 .unwrap();
         assert_eq!(sqlx::Row::get::<String, _>(&row, "detail"), set);
+        clean(&r).await;
+    }
+
+    const POLICY_KEY: [u8; 32] = [4; 32];
+
+    fn seal(ver: u64) -> proto::policy::SignedBundle {
+        let body = serde_json::to_string(&sample(TENANT, ver)).unwrap();
+        proto::policy::SignedBundle {
+            ver,
+            sig: common::sign::sign(&POLICY_KEY, &body),
+            body,
+        }
+    }
+
+    fn put_signed(r: &Rig, ver: u64) {
+        let key = common::sign::public_hex(&POLICY_KEY);
+        r.bundles.put_signed(&key, seal(ver)).unwrap();
+    }
+
+    async fn acked(r: &Rig) -> i64 {
+        sqlx::query_scalar("SELECT policy_ver_acked FROM endpoints WHERE ep_id = $1")
+            .bind(r.ep.as_str())
+            .fetch_one(&r.pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn bundle_new() {
+        let r = rig().await;
+        put_signed(&r, VER + 1);
+        match ask(&r, EpRequest::PolicyGet { have_ver: VER }).await {
+            EpReply::PolicyBundle { ver, body, sig } => {
+                assert_eq!(ver, VER + 1);
+                let key = common::sign::public_hex(&POLICY_KEY);
+                assert!(common::sign::verify(&key, &body, &sig));
+            }
+            other => panic!("{other:?}"),
+        }
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn bundle_same() {
+        let r = rig().await;
+        put_signed(&r, VER + 1);
+        let req = EpRequest::PolicyGet { have_ver: VER + 1 };
+        assert_eq!(ask(&r, req).await, EpReply::NotModified);
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn bundle_unsigned() {
+        let r = rig().await;
+        let req = EpRequest::PolicyGet { have_ver: 0 };
+        assert_eq!(code(&ask(&r, req).await), ErrorCode::PolicyStale);
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn ack_kept() {
+        let r = rig().await;
+        assert_eq!(acked(&r).await, 0);
+        let up = EpRequest::PolicyAck { ver: VER + 1 };
+        assert_eq!(ask(&r, up).await, EpReply::StatusOk);
+        assert_eq!(acked(&r).await, (VER + 1) as i64);
+        let old = EpRequest::PolicyAck { ver: 1 };
+        assert_eq!(ask(&r, old).await, EpReply::StatusOk);
+        assert_eq!(acked(&r).await, (VER + 1) as i64);
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn ack_timed() {
+        let r = rig().await;
+        r.h.acks().started(TENANT, VER + 1);
+        ask(&r, EpRequest::PolicyAck { ver: VER + 1 }).await;
+        assert!(r.h.acks().took(TENANT, VER + 1).is_some());
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn quiet_when_paused() {
+        let r = rig().await;
+        r.eps
+            .set_status(r.ep.as_str(), EndpointStatus::Suspended)
+            .await
+            .unwrap();
+        put_signed(&r, VER + 1);
+        let get = EpRequest::PolicyGet { have_ver: 0 };
+        assert_eq!(code(&ask(&r, get).await), ErrorCode::Suspended);
+        let ack = EpRequest::PolicyAck { ver: VER + 1 };
+        assert_eq!(code(&ask(&r, ack).await), ErrorCode::Suspended);
+        assert_eq!(ask(&r, EpRequest::SuspendAck).await, EpReply::StatusOk);
+        assert_eq!(acked(&r).await, 0);
         clean(&r).await;
     }
 }

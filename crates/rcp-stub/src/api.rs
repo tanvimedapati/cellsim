@@ -1,18 +1,22 @@
 use crate::control::Control;
+use crate::policy::PolicyAuthor;
 use crate::registrar::{RegError, Registrar};
-use axum::extract::State;
+use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
-use proto::admin::{TokenReply, TokenReq};
+use proto::admin::{EndpointStatus, EndpointView, PolicyChange, TokenReply, TokenReq};
 use proto::ep::RegisterReply;
 use proto::error::{ErrorCode, ErrorReply};
+use proto::policy::SignedBundle;
 use proto::regional::RegisterReq;
+use serde::Deserialize;
 use std::sync::Arc;
 
 pub struct App<C> {
     pub reg: Registrar<C>,
+    pub author: PolicyAuthor,
     pub clock: fn() -> u64,
 }
 
@@ -23,6 +27,7 @@ pub fn status_of(code: ErrorCode) -> StatusCode {
         ErrorCode::TokenInvalid => StatusCode::UNAUTHORIZED,
         ErrorCode::TokenUsed => StatusCode::CONFLICT,
         ErrorCode::TokenExpired => StatusCode::GONE,
+        ErrorCode::UnknownEndpoint => StatusCode::NOT_FOUND,
         ErrorCode::UpstreamUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::BAD_REQUEST,
     }
@@ -49,6 +54,9 @@ pub fn router<C: Control + 'static>(app: Arc<App<C>>) -> Router {
     Router::new()
         .route("/rcp/v1/tokens", post(tokens::<C>))
         .route("/rcp/v1/register", post(register::<C>))
+        .route("/rcp/v1/policy/{tenant}", get(bundle::<C>).put(change::<C>))
+        .route("/rcp/v1/endpoints/{ep}/suspend", post(suspend::<C>))
+        .route("/rcp/v1/endpoints/{ep}/resume", post(resume::<C>))
         .with_state(app)
 }
 
@@ -71,15 +79,70 @@ async fn register<C: Control + 'static>(
     Ok(Json(a.reg.register(&q, (a.clock)())?))
 }
 
+#[derive(Deserialize)]
+struct Have {
+    have: Option<u64>,
+}
+
+async fn bundle<C: Control + 'static>(
+    State(a): State<Arc<App<C>>>,
+    Path(tenant): Path<String>,
+    Query(q): Query<Have>,
+) -> Response {
+    match a.author.newer(&tenant, q.have.unwrap_or(0), (a.clock)()) {
+        Some(b) => Json(b).into_response(),
+        None => StatusCode::NOT_MODIFIED.into_response(),
+    }
+}
+
+async fn change<C: Control + 'static>(
+    State(a): State<Arc<App<C>>>,
+    Path(tenant): Path<String>,
+    Json(c): Json<PolicyChange>,
+) -> Result<Json<SignedBundle>, Failure> {
+    let signed = a.author.change(&tenant, c, (a.clock)());
+    a.reg.policy_changed(&tenant, signed.ver)?;
+    Ok(Json(signed))
+}
+
+fn view(ep_id: String, e: crate::registrar::Endpoint) -> EndpointView {
+    EndpointView {
+        ep_id,
+        tenant: e.tenant,
+        cell: e.cell,
+        status: e.status,
+        policy_ver_acked: 0,
+        last_seen: None,
+    }
+}
+
+async fn suspend<C: Control + 'static>(
+    State(a): State<Arc<App<C>>>,
+    Path(ep): Path<String>,
+) -> Result<Json<EndpointView>, Failure> {
+    let e = a.reg.set_status(&ep, EndpointStatus::Suspended)?;
+    Ok(Json(view(ep, e)))
+}
+
+async fn resume<C: Control + 'static>(
+    State(a): State<Arc<App<C>>>,
+    Path(ep): Path<String>,
+) -> Result<Json<EndpointView>, Failure> {
+    let e = a.reg.set_status(&ep, EndpointStatus::Active)?;
+    Ok(Json(view(ep, e)))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::ca::TestCa;
     use crate::control::NullControl;
+    use crate::policy::sample_template;
     use axum::body::Body;
     use axum::http::Request;
     use http_body_util::BodyExt;
     use proto::ep::Device;
+    use proto::regional::ControlKind;
     use rcgen::{CertificateParams, KeyPair};
     use serde_json::Value;
     use tower::ServiceExt;
@@ -94,10 +157,34 @@ mod tests {
         NOW
     }
 
+    type Sent = (ControlKind, String, Option<String>, Option<u64>);
+
+    #[derive(Default)]
+    struct Rec(std::sync::Mutex<Vec<Sent>>);
+
+    impl Control for Arc<Rec> {
+        fn send(
+            &self,
+            kind: ControlKind,
+            tenant: &str,
+            ep_id: Option<&str>,
+            ver: Option<u64>,
+        ) -> Result<(), crate::control::ControlError> {
+            let sent = (kind, tenant.into(), ep_id.map(String::from), ver);
+            self.0.lock().unwrap().push(sent);
+            Ok(())
+        }
+    }
+
     fn app() -> Router {
+        app_with(NullControl)
+    }
+
+    fn app_with<C: Control + 'static>(control: C) -> Router {
         let ca = TestCa::new("test ca", LIFE).unwrap();
-        let reg = Registrar::new(ca, NullControl, 0);
-        router(Arc::new(App { reg, clock }))
+        let reg = Registrar::new(ca, control, 0);
+        let author = PolicyAuthor::new([7; 32], sample_template());
+        router(Arc::new(App { reg, author, clock }))
     }
 
     async fn post_json(app: &Router, uri: &str, body: Vec<u8>) -> (StatusCode, Value) {
@@ -200,6 +287,96 @@ mod tests {
     async fn bad_json() {
         let (s, _) = post_json(&app(), "/rcp/v1/register", b"{".to_vec()).await;
         assert!(s.is_client_error());
+    }
+
+    async fn send(app: &Router, method: &str, uri: &str, body: &str) -> (StatusCode, Value) {
+        let req = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("content-type", "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        let res = app.clone().oneshot(req).await.unwrap();
+        let status = res.status();
+        let bytes = res.into_body().collect().await.unwrap().to_bytes();
+        (
+            status,
+            serde_json::from_slice(&bytes).unwrap_or(Value::Null),
+        )
+    }
+
+    #[tokio::test]
+    async fn policy_put() {
+        let rec = Arc::new(Rec::default());
+        let a = app_with(rec.clone());
+        let (s, v) = send(&a, "PUT", "/rcp/v1/policy/T1", r#"{"keepalive_s":30}"#).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["ver"], 2);
+        let body: Value = serde_json::from_str(v["body"].as_str().unwrap()).unwrap();
+        assert_eq!(body["keepalive_s"], 30);
+        assert_eq!(body["tenant"], "T1");
+        assert!(common::sign::verify(
+            &common::sign::public_hex(&[7; 32]),
+            v["body"].as_str().unwrap(),
+            v["sig"].as_str().unwrap()
+        ));
+        let sent = rec.0.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert_eq!(
+            sent[0],
+            (ControlKind::PolicyChanged, "T1".into(), None, Some(2))
+        );
+    }
+
+    #[tokio::test]
+    async fn policy_get() {
+        let a = app();
+        let (s, v) = send(&a, "GET", "/rcp/v1/policy/T1", "").await;
+        assert_eq!((s, v["ver"].as_u64()), (StatusCode::OK, Some(1)));
+        let (s, _) = send(&a, "GET", "/rcp/v1/policy/T1?have=1", "").await;
+        assert_eq!(s, StatusCode::NOT_MODIFIED);
+        send(&a, "PUT", "/rcp/v1/policy/T1", "{}").await;
+        let (s, v) = send(&a, "GET", "/rcp/v1/policy/T1?have=1", "").await;
+        assert_eq!((s, v["ver"].as_u64()), (StatusCode::OK, Some(2)));
+    }
+
+    #[tokio::test]
+    async fn policy_junk() {
+        let (s, _) = send(&app(), "PUT", "/rcp/v1/policy/T1", "{").await;
+        assert!(s.is_client_error());
+    }
+
+    #[tokio::test]
+    async fn suspend_resume() {
+        let rec = Arc::new(Rec::default());
+        let a = app_with(rec.clone());
+        let t = tokens(&a, 1).await;
+        post_json(&a, "/rcp/v1/register", body(&t[0], &csr())).await;
+        let (s, v) = send(&a, "POST", "/rcp/v1/endpoints/ep-0001/suspend", "").await;
+        assert_eq!(
+            (s, v["status"].as_str()),
+            (StatusCode::OK, Some("suspended"))
+        );
+        let (s, v) = send(&a, "POST", "/rcp/v1/endpoints/ep-0001/resume", "").await;
+        assert_eq!((s, v["status"].as_str()), (StatusCode::OK, Some("active")));
+        let sent = rec.0.lock().unwrap();
+        let kinds: Vec<ControlKind> = sent.iter().map(|m| m.0).collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ControlKind::EndpointAdded,
+                ControlKind::Suspend,
+                ControlKind::Resume
+            ]
+        );
+        assert_eq!(sent[1].2.as_deref(), Some("ep-0001"));
+    }
+
+    #[tokio::test]
+    async fn suspend_unknown() {
+        let (s, v) = send(&app(), "POST", "/rcp/v1/endpoints/ep-9/suspend", "").await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        assert_eq!(v["code"], "unknown_endpoint");
     }
 
     #[test]

@@ -2,7 +2,7 @@ use bytes::Bytes;
 use http_body_util::{BodyExt, Full};
 use hyper::client::conn::http1;
 use hyper::header::{CONNECTION, CONTENT_TYPE, HOST};
-use hyper::Request;
+use hyper::{Method, Request};
 use hyper_util::rt::TokioIo;
 use proto::error::{ErrorCode, ErrorReply};
 use rustls::pki_types::ServerName;
@@ -90,12 +90,29 @@ impl HttpClient {
     }
 
     pub async fn post(&self, path: &str, body: Vec<u8>) -> Result<Raw, ClientError> {
-        tokio::time::timeout(self.timeout, self.exchange(path, body))
+        self.request(Method::POST, path, body).await
+    }
+
+    pub async fn put(&self, path: &str, body: Vec<u8>) -> Result<Raw, ClientError> {
+        self.request(Method::PUT, path, body).await
+    }
+
+    pub async fn get(&self, path: &str) -> Result<Raw, ClientError> {
+        self.request(Method::GET, path, Vec::new()).await
+    }
+
+    async fn request(&self, method: Method, path: &str, body: Vec<u8>) -> Result<Raw, ClientError> {
+        tokio::time::timeout(self.timeout, self.exchange(method, path, body))
             .await
             .map_err(|_| ClientError::Timeout)?
     }
 
-    async fn exchange(&self, path: &str, body: Vec<u8>) -> Result<Raw, ClientError> {
+    async fn exchange(
+        &self,
+        method: Method,
+        path: &str,
+        body: Vec<u8>,
+    ) -> Result<Raw, ClientError> {
         let tcp = TcpStream::connect(self.addr)
             .await
             .map_err(|e| ClientError::Connect(e.to_string()))?;
@@ -105,13 +122,19 @@ impl HttpClient {
                     .connect(name.clone(), tcp)
                     .await
                     .map_err(|e| ClientError::Connect(e.to_string()))?;
-                self.send(stream, path, body).await
+                self.send(stream, method, path, body).await
             }
-            None => self.send(tcp, path, body).await,
+            None => self.send(tcp, method, path, body).await,
         }
     }
 
-    async fn send<S>(&self, io: S, path: &str, body: Vec<u8>) -> Result<Raw, ClientError>
+    async fn send<S>(
+        &self,
+        io: S,
+        method: Method,
+        path: &str,
+        body: Vec<u8>,
+    ) -> Result<Raw, ClientError>
     where
         S: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     {
@@ -119,7 +142,9 @@ impl HttpClient {
             .await
             .map_err(|e| ClientError::Connect(e.to_string()))?;
         tokio::spawn(conn);
-        let req = Request::post(path)
+        let req = Request::builder()
+            .method(method)
+            .uri(path)
             .header(HOST, self.addr.to_string())
             .header(CONTENT_TYPE, JSON)
             .header(CONNECTION, "close")

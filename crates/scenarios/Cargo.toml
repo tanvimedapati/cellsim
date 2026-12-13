@@ -7,3 +7,8 @@ publish.workspace = true
 [dependencies]
 proto.workspace = true
 common.workspace = true
+sim-ep.workspace = true
+sqlx.workspace = true
+tokio.workspace = true
+serde.workspace = true
+serde_json.workspace = true

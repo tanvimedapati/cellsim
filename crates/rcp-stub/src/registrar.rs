@@ -3,6 +3,7 @@
 use crate::ca::{CaError, TestCa};
 use crate::control::{Control, ControlError};
 use crate::tokens::TokenStore;
+use proto::admin::EndpointStatus;
 use proto::ep::RegisterReply;
 use proto::error::ErrorCode;
 use proto::regional::{ControlKind, RegisterReq};
@@ -20,12 +21,15 @@ pub enum RegError {
     Ca(#[from] CaError),
     #[error(transparent)]
     Cell(#[from] ControlError),
+    #[error("unknown endpoint")]
+    Unknown,
 }
 
 impl RegError {
     pub fn code(&self) -> ErrorCode {
         match self {
             RegError::Token(c) => *c,
+            RegError::Unknown => ErrorCode::UnknownEndpoint,
             RegError::Ca(CaError::Cert(_)) => ErrorCode::CsrMismatch,
             RegError::Ca(_) | RegError::Cell(_) => ErrorCode::UpstreamUnavailable,
         }
@@ -38,6 +42,7 @@ pub struct Endpoint {
     pub group: String,
     pub cell: String,
     pub serial: String,
+    pub status: EndpointStatus,
 }
 
 pub struct Registrar<C> {
@@ -82,6 +87,27 @@ impl<C: Control> Registrar<C> {
         format!("ep-{n:0ID_DIGITS$}")
     }
 
+    pub fn set_status(&self, ep_id: &str, status: EndpointStatus) -> Result<Endpoint, RegError> {
+        let ep = {
+            let mut all = self.lock();
+            let ep = all.get_mut(ep_id).ok_or(RegError::Unknown)?;
+            ep.status = status;
+            ep.clone()
+        };
+        let kind = match status {
+            EndpointStatus::Suspended => ControlKind::Suspend,
+            EndpointStatus::Active => ControlKind::Resume,
+        };
+        self.control.send(kind, &ep.tenant, Some(ep_id), None)?;
+        Ok(ep)
+    }
+
+    pub fn policy_changed(&self, tenant: &str, ver: u64) -> Result<(), RegError> {
+        Ok(self
+            .control
+            .send(ControlKind::PolicyChanged, tenant, None, Some(ver))?)
+    }
+
     pub fn register(&self, req: &RegisterReq, now_s: u64) -> Result<RegisterReply, RegError> {
         self.tokens
             .check(&req.token, now_s)
@@ -99,6 +125,7 @@ impl<C: Control> Registrar<C> {
                 group: enrol.group,
                 cell: req.cell.clone(),
                 serial: issued.serial,
+                status: EndpointStatus::Active,
             },
         );
         let sent = self.control.send(

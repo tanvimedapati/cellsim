@@ -35,7 +35,7 @@ fn window(params: &mut CertificateParams) {
 fn leaf(
     cn: &str,
     names: Vec<String>,
-    usage: ExtendedKeyUsagePurpose,
+    usage: Vec<ExtendedKeyUsagePurpose>,
     ca: &Certificate,
     ca_key: &KeyPair,
 ) -> Result<(String, String), CertError> {
@@ -43,7 +43,7 @@ fn leaf(
     let mut p = CertificateParams::new(names)?;
     p.distinguished_name.push(DnType::CommonName, cn);
     p.key_usages = vec![KeyUsagePurpose::DigitalSignature];
-    p.extended_key_usages = vec![usage];
+    p.extended_key_usages = usage;
     window(&mut p);
     let cert = p.signed_by(&key, ca, ca_key)?;
     Ok((cert.pem(), key.serialize_pem()))
@@ -71,25 +71,23 @@ pub fn generate(dir: &Path, cell_id: &str) -> Result<Vec<String>, CertError> {
     p.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
     window(&mut p);
     let ca = p.self_signed(&ca_key)?;
-    let server = ExtendedKeyUsagePurpose::ServerAuth;
-    let epm = leaf(
-        EPM_NAME,
-        vec![EPM_NAME.into()],
-        server.clone(),
-        &ca,
-        &ca_key,
-    )?;
+    let server = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let both = vec![
+        ExtendedKeyUsagePurpose::ServerAuth,
+        ExtendedKeyUsagePurpose::ClientAuth,
+    ];
+    let epm = leaf(EPM_NAME, vec![EPM_NAME.into()], server, &ca, &ca_key)?;
     let regional = leaf(
         REGIONAL_NAME,
         vec![REGIONAL_NAME.into()],
-        server,
+        both,
         &ca,
         &ca_key,
     )?;
     let cell = leaf(
         cell_id,
         vec![],
-        ExtendedKeyUsagePurpose::ClientAuth,
+        vec![ExtendedKeyUsagePurpose::ClientAuth],
         &ca,
         &ca_key,
     )?;
@@ -135,10 +133,14 @@ mod tests {
     }
 
     async fn serve_regional(dir: &Path) -> std::net::SocketAddr {
+        serve_as(dir, REGIONAL_CERT, REGIONAL_KEY).await
+    }
+
+    async fn serve_as(dir: &Path, cert: &str, key: &str) -> std::net::SocketAddr {
         let cfg = tls::server_config_strict(
             &read(dir, CA_CERT).unwrap(),
-            &read(dir, REGIONAL_CERT).unwrap(),
-            &read(dir, REGIONAL_KEY).unwrap(),
+            &read(dir, cert).unwrap(),
+            &read(dir, key).unwrap(),
         )
         .unwrap();
         let app = Router::new().route(PATH, post(|| async { "{}" }));
@@ -166,6 +168,23 @@ mod tests {
         );
         let cfg = tls::client_config(&ca, Some((&pair.0, &pair.1))).unwrap();
         let http = HttpClient::tls(addr, cfg, REGIONAL_NAME, WAIT).unwrap();
+        let raw = http.post(PATH, b"{}".to_vec()).await.unwrap();
+        assert_eq!(raw.status, 200);
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn regional_calls_cell() {
+        let dir = scratch();
+        generate(&dir, CELL).unwrap();
+        let addr = serve_as(&dir, EPM_CERT, EPM_KEY).await;
+        let ca = read(&dir, CA_CERT).unwrap();
+        let pair = (
+            read(&dir, REGIONAL_CERT).unwrap(),
+            read(&dir, REGIONAL_KEY).unwrap(),
+        );
+        let cfg = tls::client_config(&ca, Some((&pair.0, &pair.1))).unwrap();
+        let http = HttpClient::tls(addr, cfg, EPM_NAME, WAIT).unwrap();
         let raw = http.post(PATH, b"{}".to_vec()).await.unwrap();
         assert_eq!(raw.status, 200);
         let _ = fs::remove_dir_all(&dir);

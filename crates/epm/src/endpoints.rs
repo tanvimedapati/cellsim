@@ -57,6 +57,12 @@ pub trait EndpointStore {
     ) -> impl Future<Output = Result<bool, EndpointError>> + Send;
 
     fn touch(&self, ep_id: &str) -> impl Future<Output = Result<(), EndpointError>> + Send;
+
+    fn set_policy_acked(
+        &self,
+        ep_id: &str,
+        ver: u64,
+    ) -> impl Future<Output = Result<(), EndpointError>> + Send;
 }
 
 #[derive(Clone)]
@@ -122,6 +128,15 @@ impl EndpointStore for PgEndpoints {
             .execute(&self.pool)
             .await?;
         Ok(done.rows_affected() == 1)
+    }
+
+    async fn set_policy_acked(&self, ep_id: &str, ver: u64) -> Result<(), EndpointError> {
+        sqlx::query("UPDATE endpoints SET policy_ver_acked = GREATEST(policy_ver_acked, $2) WHERE ep_id = $1")
+            .bind(ep_id)
+            .bind(ver as i64)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
     }
 
     async fn touch(&self, ep_id: &str) -> Result<(), EndpointError> {

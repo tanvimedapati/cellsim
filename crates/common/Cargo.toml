@@ -24,6 +24,8 @@ http-body-util.workspace = true
 bytes.workspace = true
 proto.workspace = true
 hex.workspace = true
+getrandom.workspace = true
+ed25519-dalek.workspace = true
 
 [dev-dependencies]
 rcgen.workspace = true

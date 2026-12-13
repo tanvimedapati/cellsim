@@ -59,3 +59,26 @@ start_delay_max_s = 10
 [targets]
 auth_p99_ms = 500
 error_rate = 0.001
+keyset_p99_ms = 2000
+register_p99_ms = 2000
+suspend_s = 60
+
+[checks]
+steady_s = 3900
+policy_at_s = 2400
+suspend_at_s = 3750
+suspend_count = 100
+keysets_needed = 3
+replay_endpoints = 50
+replay_rounds = 2
+replay_at_s = 1800
+reg_valid = 10000
+reg_per_s = 50
+reg_reused = 100
+reg_expired = 100
+reg_expired_ttl_s = 1
+reg_sample = 100
+token_ttl_s = 14400
+tenant = "T1"
+group = "finance"
+

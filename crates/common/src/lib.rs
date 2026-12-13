@@ -3,5 +3,7 @@ pub mod config;
 pub mod ids;
 pub mod metrics;
 pub mod pki;
+pub mod policy;
 pub mod serve;
+pub mod sign;
 pub mod tls;

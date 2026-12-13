@@ -1,6 +1,7 @@
 use serde::{Deserialize, Serialize};
 
 pub const VERSION: u8 = 1;
+pub const PUSH_ID_PREFIX: &str = "push-";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Envelope<T> {

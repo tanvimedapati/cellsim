@@ -1,7 +1,7 @@
 use common::client::HttpClient;
 use common::config::Settings;
 use common::metrics;
-use common::pki::{acceptor, CA_CERT, CLIENTS_CA, EPM_CERT, EPM_KEY};
+use common::pki::{acceptor, read, CA_CERT, CLIENTS_CA, EPM_CERT, EPM_KEY, POLICY_PUB};
 use eki_stub::seed;
 use eki_stub::source::{KeySource, SeedSource, CELL_ROLE};
 use epm::auth::Authenticator;
@@ -14,8 +14,10 @@ use epm::handler::CellHandler;
 use epm::keysets::KeysetService;
 use epm::ledger::PgLedger;
 use epm::nonce::RedisNonceStore;
+use epm::push::Registry;
 use epm::register::RegisterHandler;
-use epm::tls_server::{app, serve, HANDSHAKE_TIMEOUT};
+use epm::subscriber::Subscriber;
+use epm::tls_server::{app_with, serve, HANDSHAKE_TIMEOUT};
 use epm::verify::SoftVerifier;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
@@ -87,17 +89,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         cfg.run.cell_id.clone(),
         cell_kek,
     );
-    let bundles = MemBundles::new();
+    let bundles = Arc::new(MemBundles::new());
     bundles.put(from_settings(&cfg, LAB_TENANT, LAB_POLICY_VER));
     let handler = CellHandler::new(
         endpoints.clone(),
         failures,
         auth,
         keysets,
-        bundles,
+        bundles.clone(),
         now_s,
         cfg.auth.nonce_ttl_s,
     );
+    let registry = Registry::default();
+    let public = String::from_utf8(read(Path::new(&cfg.tls.dir), POLICY_PUB)?)?;
+    let subscriber = Subscriber::connect(
+        DB_HOST,
+        cfg.db.redis_port,
+        endpoints.clone(),
+        bundles,
+        registry.clone(),
+        handler.acks(),
+        public.trim().into(),
+    )
+    .await
+    .map_err(|e| e.0)?;
+    let loaded = subscriber.load_all().await.map_err(|e| e.0)?;
+    println!("loaded {loaded} signed bundles from redis");
+    tokio::spawn(subscriber.run());
     let regional = Enrolling::new(GatewayClient::new(gateway), endpoints);
     let reg = Arc::new(RegisterHandler::new(regional, cfg.run.cell_id.clone()));
     metrics::install(SocketAddr::from((METRICS_IP, cfg.ports.metrics_epm)))?;
@@ -107,7 +125,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     serve(
         listener,
         tls,
-        app(reg, Arc::new(handler)),
+        app_with(reg, Arc::new(handler), registry),
         HANDSHAKE_TIMEOUT,
     )
     .await;

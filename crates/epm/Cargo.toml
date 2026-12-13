@@ -25,11 +25,11 @@ hyper-util.workspace = true
 tokio-rustls.workspace = true
 time.workspace = true
 serde.workspace = true
+futures-util.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true
 tokio-tungstenite.workspace = true
-futures-util.workspace = true
 rcgen.workspace = true
 sim-ep.workspace = true
 rcp-stub.workspace = true

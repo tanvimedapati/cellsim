@@ -83,6 +83,30 @@ pub struct Fleet {
 pub struct Targets {
     pub auth_p99_ms: u64,
     pub error_rate: f64,
+    pub keyset_p99_ms: u64,
+    pub register_p99_ms: u64,
+    pub suspend_s: u64,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct Checks {
+    pub steady_s: u64,
+    pub policy_at_s: u64,
+    pub suspend_at_s: u64,
+    pub suspend_count: usize,
+    pub keysets_needed: u64,
+    pub replay_endpoints: usize,
+    pub replay_rounds: usize,
+    pub replay_at_s: u64,
+    pub reg_valid: usize,
+    pub reg_per_s: u32,
+    pub reg_reused: usize,
+    pub reg_expired: usize,
+    pub reg_expired_ttl_s: u64,
+    pub reg_sample: usize,
+    pub token_ttl_s: u64,
+    pub tenant: String,
+    pub group: String,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -98,6 +122,7 @@ pub struct Settings {
     pub policy: Policy,
     pub fleet: Fleet,
     pub targets: Targets,
+    pub checks: Checks,
 }
 
 #[derive(Debug, thiserror::Error)]
