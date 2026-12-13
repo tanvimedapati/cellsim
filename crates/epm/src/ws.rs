@@ -9,12 +9,14 @@ use common::ids::EpId;
 use common::metrics::{Dir, Meter};
 use proto::ep::{EpReply, EpRequest};
 use proto::error::{ErrorCode, ErrorReply};
+use std::sync::atomic::{AtomicI64, Ordering};
 use std::sync::Arc;
 use tokio::sync::mpsc;
 
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
 const QUEUE: usize = 32;
 const OPEN: &str = "ws.open";
+static LIVE: AtomicI64 = AtomicI64::new(0);
 
 pub use common::serve::Peer;
 
@@ -57,7 +59,18 @@ fn text_of<T: serde::Serialize>(msg: &T) -> Option<Message> {
         .map(|s| Message::Text(s.into()))
 }
 
-async fn pump<H: Handler + Send + Sync + 'static>(mut socket: WebSocket, ep: EpId, h: Arc<H>) {
+fn track(step: i64) {
+    let now = LIVE.fetch_add(step, Ordering::Relaxed) + step;
+    Meter::new(MODULE).connections(now as f64);
+}
+
+async fn pump<H: Handler + Send + Sync + 'static>(socket: WebSocket, ep: EpId, h: Arc<H>) {
+    track(1);
+    drive(socket, ep, h).await;
+    track(-1);
+}
+
+async fn drive<H: Handler + Send + Sync + 'static>(mut socket: WebSocket, ep: EpId, h: Arc<H>) {
     let (in_tx, in_rx) = mpsc::channel::<String>(QUEUE);
     let (out_tx, mut out_rx) = mpsc::channel::<Out>(QUEUE);
     let (_push_tx, push_rx) = mpsc::channel(QUEUE);

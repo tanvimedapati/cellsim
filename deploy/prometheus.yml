@@ -1,0 +1,9 @@
+global:
+  scrape_interval: 5s
+scrape_configs:
+  - job_name: cell
+    static_configs:
+      - targets: ['127.0.0.1:18711', '127.0.0.1:18712', '127.0.0.1:18713', '127.0.0.1:18714', '127.0.0.1:18715']
+  - job_name: sim
+    static_configs:
+      - targets: ['127.0.0.1:18716']

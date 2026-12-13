@@ -3,7 +3,10 @@ use crate::nonce::NonceStore;
 use crate::verify::{KeyVerifier, VerifyError};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use common::metrics::Meter;
 use proto::error::ErrorCode;
+
+const MODULE: &str = "epm";
 
 #[derive(Debug, PartialEq, Eq)]
 pub struct Challenge {
@@ -116,8 +119,11 @@ impl<N: NonceStore, V: KeyVerifier, L: KeyLedger> Authenticator<N, V, L> {
             }
         }
         match self.ledger.consume(set_id, idx).await.map_err(internal)? {
-            Consumed::Ok => {}
-            Consumed::KeyUsed => return self.refuse(ep_id, AuthError::KeyUsed, set_id, idx).await,
+            Consumed::Ok => Meter::new(MODULE).kauth_consumed(),
+            Consumed::KeyUsed => {
+                Meter::new(MODULE).kauth_reuse_refused();
+                return self.refuse(ep_id, AuthError::KeyUsed, set_id, idx).await;
+            }
             Consumed::SetExpired | Consumed::Unknown => {
                 return self
                     .refuse(ep_id, AuthError::KeysetExpired, set_id, idx)

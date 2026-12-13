@@ -1,7 +1,9 @@
 use crate::keyring::KeyRing;
 use crate::link::{Link, LinkError};
+use crate::recorder::{self, Recorder};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use common::metrics::{result_of, Dir, Meter};
 use eki_stub::source::KEY_LEN;
 use eki_stub::wrap::KeyWrapper;
 use hmac::{Hmac, Mac};
@@ -13,7 +15,7 @@ use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
 const AGENT_VER: &str = "sim-0.1";
-const PERCENT: f64 = 100.0;
+const MODULE: &str = "sim-ep";
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
@@ -35,6 +37,7 @@ pub struct Stats {
     pub failed: u64,
     pub keysets: u64,
     pub pings: u64,
+    pub out_of_keys: u64,
     pub took: Vec<Duration>,
     pub last_keys_left: Option<u32>,
     pub last_error: Option<String>,
@@ -42,11 +45,7 @@ pub struct Stats {
 
 impl Stats {
     pub fn percentile(&self, pct: f64) -> Option<Duration> {
-        let mut sorted = self.took.clone();
-        sorted.sort();
-        let last = sorted.len().checked_sub(1)?;
-        let at = ((pct / PERCENT) * last as f64).ceil() as usize;
-        sorted.get(at.min(last)).copied()
+        recorder::percentile(&self.took, pct)
     }
 }
 
@@ -68,6 +67,7 @@ pub struct Agent {
     ping_every: Duration,
     policy_ver: u64,
     pub stats: Stats,
+    pub rec: Recorder,
 }
 
 pub fn now_s() -> u64 {
@@ -100,7 +100,21 @@ impl Agent {
             ping_every: Duration::ZERO,
             policy_ver: 0,
             stats: Stats::default(),
+            rec: Recorder::default(),
         }
+    }
+
+    async fn ask(&mut self, kind: &'static str, req: EpRequest) -> Result<EpReply, AgentError> {
+        let meter = Meter::new(MODULE);
+        meter.request(kind, Dir::Fwd, common::metrics::OK);
+        let started = Instant::now();
+        let out = self.link.ask(req, self.cfg.step_wait).await;
+        let took = started.elapsed();
+        let ok = matches!(&out, Ok(r) if !matches!(r, EpReply::Error(_)));
+        self.rec.record(kind, took, ok);
+        meter.request(kind, Dir::FwdReply, result_of(ok));
+        meter.timed(kind, took);
+        Ok(out?)
     }
 
     pub fn keys_left(&self) -> u32 {
@@ -114,7 +128,7 @@ impl Agent {
             set_id: self.held.as_ref().map(|h| h.0.clone()),
             keys_left: self.ring.left(),
         };
-        match self.link.ask(req, self.cfg.step_wait).await? {
+        match self.ask(recorder::HELLO, req).await? {
             EpReply::HelloOk {
                 policy_ver,
                 auth_interval_s,
@@ -137,7 +151,7 @@ impl Agent {
             tunnels: 0,
             policy_ver: self.policy_ver,
         };
-        match self.link.ask(req, self.cfg.step_wait).await? {
+        match self.ask(recorder::PING, req).await? {
             EpReply::Pong { .. } => {
                 self.stats.pings += 1;
                 Ok(())
@@ -148,8 +162,7 @@ impl Agent {
 
     pub async fn keyset(&mut self, reason: KeysetReason) -> Result<(), AgentError> {
         let reply = self
-            .link
-            .ask(EpRequest::KeysetGet { reason }, self.cfg.step_wait)
+            .ask(recorder::KEYSET, EpRequest::KeysetGet { reason })
             .await?;
         let EpReply::KeysetOk {
             set_id,
@@ -173,11 +186,7 @@ impl Agent {
     }
 
     async fn challenge(&mut self) -> Result<String, AgentError> {
-        match self
-            .link
-            .ask(EpRequest::AuthStart, self.cfg.step_wait)
-            .await?
-        {
+        match self.ask(recorder::AUTH_START, EpRequest::AuthStart).await? {
             EpReply::AuthChallenge { nonce, .. } => Ok(nonce),
             other => Err(refused(other)),
         }
@@ -186,6 +195,8 @@ impl Agent {
     pub async fn auth_once(&mut self) -> Result<u32, AgentError> {
         let started = Instant::now();
         let out = self.try_auth().await;
+        self.rec
+            .record(recorder::AUTH, started.elapsed(), out.is_ok());
         match &out {
             Ok(left) => {
                 self.stats.ok += 1;
@@ -193,6 +204,9 @@ impl Agent {
                 self.stats.last_keys_left = Some(*left);
             }
             Err(e) => {
+                if matches!(e, AgentError::NoKey) {
+                    self.stats.out_of_keys += 1;
+                }
                 self.stats.failed += 1;
                 self.stats.last_error = Some(e.to_string());
             }
@@ -219,7 +233,7 @@ impl Agent {
             mac: a.mac,
         };
         self.last_answer = Some(req.clone());
-        match self.link.ask(req, self.cfg.step_wait).await? {
+        match self.ask(recorder::AUTH_ANSWER, req).await? {
             EpReply::AuthResult {
                 ok: true,
                 keys_left,
@@ -259,6 +273,19 @@ impl Agent {
     pub async fn run_with(
         &mut self,
         rounds: u32,
+        tick: impl FnMut(&Stats),
+    ) -> Result<(), AgentError> {
+        self.drive(rounds, None, tick).await
+    }
+
+    pub async fn run_until(&mut self, until: tokio::time::Instant) -> Result<(), AgentError> {
+        self.drive(u32::MAX, Some(until), |_| {}).await
+    }
+
+    async fn drive(
+        &mut self,
+        rounds: u32,
+        until: Option<tokio::time::Instant>,
         mut tick: impl FnMut(&Stats),
     ) -> Result<(), AgentError> {
         self.hello().await?;
@@ -272,6 +299,9 @@ impl Agent {
             } else {
                 next_auth.min(next_ping)
             };
+            if until.is_some_and(|u| wake >= u) {
+                break;
+            }
             tokio::time::sleep_until(wake).await;
             let now = tokio::time::Instant::now();
             if now >= next_auth {
