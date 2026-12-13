@@ -44,7 +44,7 @@ keepalive_s = 60
 missed_keepalives = 2
 
 [cert]
-life_s = 3600
+life_s = 14400
 renew_fraction = 0.8
 
 [policy]
