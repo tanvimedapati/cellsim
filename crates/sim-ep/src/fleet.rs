@@ -5,6 +5,7 @@ use crate::recorder::{self, Recorder, Row};
 use crate::store::{self, Saved};
 use common::client::HttpClient;
 use common::config::Settings;
+use common::metrics::Meter;
 use common::pki::{read, CA_CERT, EPM_NAME, POLICY_PUB};
 use common::tls;
 use eki_stub::seed;
@@ -58,6 +59,24 @@ pub struct Live {
     pub dead: AtomicU64,
     pub acked: Arc<AtomicU64>,
     pub suspended: Arc<AtomicU64>,
+}
+
+impl Live {
+    pub fn counts(&self) -> [(&'static str, u64); 5] {
+        [
+            ("policy_acked", self.acked.load(Ordering::Relaxed)),
+            ("suspended", self.suspended.load(Ordering::Relaxed)),
+            ("started", self.started.load(Ordering::Relaxed)),
+            ("connected", self.connected.load(Ordering::Relaxed)),
+            ("dead", self.dead.load(Ordering::Relaxed)),
+        ]
+    }
+
+    pub fn publish(&self, meter: &Meter) {
+        for (state, n) in self.counts() {
+            meter.endpoints(state, n as f64);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize)]

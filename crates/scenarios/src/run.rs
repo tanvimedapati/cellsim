@@ -2,6 +2,7 @@ use crate::admin::{now_ms, Admin};
 use crate::audit;
 use crate::checks::{self, CheckResult, Registration};
 use common::config::Settings;
+use common::metrics::Meter;
 use proto::policy::PeerRule;
 use serde::Serialize;
 use sim_ep::burst::{burst, refusals, sample_works};
@@ -17,6 +18,8 @@ use tokio::time::Instant;
 
 const EPM_IP: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const REPORT_EVERY: Duration = Duration::from_secs(60);
+const GAUGE_EVERY: Duration = Duration::from_secs(5);
+const METER_MODULE: &str = "sim-ep";
 const REG_DIR: &str = "reg";
 
 fn write<T: Serialize>(out: &Path, name: &str, value: &T) -> Result<(), String> {
@@ -30,8 +33,17 @@ fn epm(cfg: &Settings) -> SocketAddr {
 }
 
 async fn report(live: Arc<Live>, total: Duration) {
+    let meter = Meter::new(METER_MODULE);
     let began = Instant::now();
+    let mut last = None;
     loop {
+        live.publish(&meter);
+        let due = last.is_none_or(|t: Instant| t.elapsed() >= REPORT_EVERY);
+        if !due {
+            tokio::time::sleep(GAUGE_EVERY).await;
+            continue;
+        }
+        last = Some(Instant::now());
         println!(
             "{:>5}s of {}s: connected {} dead {} acked {} suspended {}",
             began.elapsed().as_secs(),
@@ -41,7 +53,7 @@ async fn report(live: Arc<Live>, total: Duration) {
             live.acked.load(Ordering::Relaxed),
             live.suspended.load(Ordering::Relaxed)
         );
-        tokio::time::sleep(REPORT_EVERY).await;
+        tokio::time::sleep(GAUGE_EVERY).await;
     }
 }
 

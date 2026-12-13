@@ -12,7 +12,6 @@ use sim_ep::identity::new_identity;
 use sim_ep::link::Link;
 use std::net::{SocketAddr, ToSocketAddrs};
 use std::path::Path;
-use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -120,20 +119,8 @@ async fn watch(live: Arc<Live>, run_for: Duration) {
     let meter = Meter::new(MODULE);
     let began = tokio::time::Instant::now();
     loop {
-        let (s, c, d) = (
-            live.started.load(Ordering::Relaxed),
-            live.connected.load(Ordering::Relaxed),
-            live.dead.load(Ordering::Relaxed),
-        );
-        let (a, p) = (
-            live.acked.load(Ordering::Relaxed),
-            live.suspended.load(Ordering::Relaxed),
-        );
-        meter.endpoints("policy_acked", a as f64);
-        meter.endpoints("suspended", p as f64);
-        meter.endpoints("started", s as f64);
-        meter.endpoints("connected", c as f64);
-        meter.endpoints("dead", d as f64);
+        live.publish(&meter);
+        let [(_, a), (_, p), (_, s), (_, c), (_, d)] = live.counts();
         println!(
             "{:>5}s of {}s: started {s} connected {c} dead {d} acked {a} suspended {p}",
             began.elapsed().as_secs(),
