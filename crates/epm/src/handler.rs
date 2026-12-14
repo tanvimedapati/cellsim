@@ -16,10 +16,15 @@ use cpol::engine::Ctx;
 use proto::admin::EndpointStatus;
 use proto::ep::{EpReply, EpRequest};
 use proto::error::{ErrorCode, ErrorReply};
-use proto::policy::{Action, DecideReq, PolicyBundle};
+use proto::policy::{Action, DecideReq, Decision, PolicyBundle};
+use proto::regional::CertReq;
 use std::sync::Arc;
 
 const SESSION_BYTES: usize = 8;
+const CERT_RENEW: &str = "cert.renew";
+const CERT_DENIED: &str = "cert.denied";
+const PEER_OK: &str = "peer.ok";
+const PEER_DENIED: &str = "peer.denied";
 
 pub struct CellHandler<E, F, N, V, L, B, R> {
     endpoints: E,
@@ -31,6 +36,21 @@ pub struct CellHandler<E, F, N, V, L, B, R> {
     challenge_retry_s: u64,
     acks: Arc<Acks>,
     policy: Policy,
+}
+
+#[derive(Clone, Copy)]
+struct About<'a> {
+    peer: Option<(&'a str, &'a str)>,
+    csr_ok: bool,
+}
+
+impl Default for About<'_> {
+    fn default() -> Self {
+        Self {
+            peer: None,
+            csr_ok: true,
+        }
+    }
 }
 
 fn refuse(code: ErrorCode, msg: &str) -> EpReply {
@@ -84,12 +104,32 @@ where
         rec: &EpRecord,
         bundle: &PolicyBundle,
         action: Action,
-        (sets_in_ttl, old_set_used_up): (u32, bool),
+        standing: (u32, bool),
     ) -> Option<EpReply> {
+        self.decision(ep, rec, bundle, action, standing, About::default())
+            .await
+            .err()
+    }
+
+    async fn decision(
+        &self,
+        ep: &str,
+        rec: &EpRecord,
+        bundle: &PolicyBundle,
+        action: Action,
+        (sets_in_ttl, old_set_used_up): (u32, bool),
+        about: About<'_>,
+    ) -> Result<Decision, EpReply> {
+        let peer = about.peer;
+        let csr_ok = about.csr_ok;
         let failures = match self.failures.count(ep).await {
             Ok(n) => n,
-            Err(e) => return Some(refuse(ErrorCode::UpstreamUnavailable, &e.0)),
+            Err(e) => return Err(refuse(ErrorCode::UpstreamUnavailable, &e.0)),
         };
+        let peer_bundle = peer
+            .map(|(_, t)| t)
+            .filter(|t| *t != rec.tenant)
+            .and_then(|t| self.bundles.get(t));
         let ctx = Ctx {
             now_s: (self.clock)(),
             enrolled: true,
@@ -97,19 +137,20 @@ where
             failures,
             sets_in_ttl,
             old_set_used_up,
-            csr_matches: true,
+            csr_matches: csr_ok,
             offline_s: 0,
-            peer_bundle: None,
+            peer_bundle: peer_bundle.as_deref(),
         };
         let req = DecideReq {
             tenant: rec.tenant.clone(),
             ep_id: ep.to_string(),
             action,
-            peer_ep: None,
+            peer_ep: peer.map(|(e, _)| e.to_string()),
+            peer_tenant: peer.map(|(_, t)| t.to_string()),
         };
         let d = self.policy.decide(bundle, &req, &ctx).await;
         if d.allow {
-            return None;
+            return Ok(d);
         }
         let code = d.reason.unwrap_or(ErrorCode::UpstreamUnavailable);
         let mut reply = ErrorReply::new(code, "refused by policy");
@@ -118,7 +159,99 @@ where
                 reply = reply.retry_after(left);
             }
         }
-        Some(EpReply::Error(reply))
+        Err(EpReply::Error(reply))
+    }
+
+    async fn peer_inner(
+        &self,
+        id: &str,
+        rec: &EpRecord,
+        bundle: &PolicyBundle,
+        addr: &str,
+    ) -> EpReply {
+        let Some(peer_id) = common::addr::ep_of(addr) else {
+            return refuse(ErrorCode::PeerDenied, "unknown address");
+        };
+        let far = match self.endpoints.get(&peer_id).await {
+            Ok(Some(p)) if p.status == EndpointStatus::Active => p,
+            Ok(_) => return refuse(ErrorCode::PeerDenied, "peer not reachable"),
+            Err(e) => return refuse(ErrorCode::UpstreamUnavailable, &e.0),
+        };
+        let asked = Some((peer_id.as_str(), far.tenant.as_str()));
+        match self
+            .decision(
+                id,
+                rec,
+                bundle,
+                Action::Peer,
+                (0, false),
+                About {
+                    peer: asked,
+                    csr_ok: true,
+                },
+            )
+            .await
+        {
+            Err(denied) => denied,
+            Ok(d) => EpReply::PeerOk {
+                ike_id: peer_id.clone(),
+                ep_id: peer_id,
+                tenant: far.tenant,
+                addr: addr.to_string(),
+                allow: true,
+                idle_s: d.obligations.idle_s,
+            },
+        }
+    }
+    async fn peer(&self, id: &str, rec: &EpRecord, bundle: &PolicyBundle, addr: &str) -> EpReply {
+        let out = self.peer_inner(id, rec, bundle, addr).await;
+
+        let event = if matches!(out, EpReply::PeerOk { .. }) {
+            PEER_OK
+        } else {
+            PEER_DENIED
+        };
+
+        let _ = self.endpoints.audit(id, event, addr).await;
+
+        out
+    }
+    async fn cert(&self, id: &str, rec: &EpRecord, bundle: &PolicyBundle, csr: &str) -> EpReply {
+        let ok = crate::csr::names(csr, id);
+        if let Err(denied) = self
+            .decision(
+                id,
+                rec,
+                bundle,
+                Action::Cert,
+                (0, false),
+                About {
+                    peer: None,
+                    csr_ok: ok,
+                },
+            )
+            .await
+        {
+            let _ = self.endpoints.audit(id, CERT_DENIED, "").await;
+            return denied;
+        }
+        let req = CertReq {
+            ep_id: id.to_string(),
+            csr: csr.to_string(),
+        };
+        match self.keysets.renew(&req).await {
+            Err(e) => EpReply::Error(e),
+            Ok(r) => {
+                if let Err(e) = self.endpoints.set_serial(id, &r.serial).await {
+                    return refuse(ErrorCode::UpstreamUnavailable, &e.0);
+                }
+                let _ = self.endpoints.audit(id, CERT_RENEW, &r.serial).await;
+                EpReply::CertOk {
+                    cert: r.cert,
+                    not_after: r.not_after,
+                }
+            }
+        }
     }
 
     async fn keyset(&self, ep: &str, rec: &EpRecord, bundle: &PolicyBundle) -> EpReply {
@@ -147,7 +280,7 @@ where
             return refuse(ErrorCode::Suspended, "endpoint is suspended");
         }
         let Some(signed) = self.bundles.signed(&rec.tenant) else {
-            return refuse(ErrorCode::PolicyStale, "no signed bundle yet");
+            return EpReply::NotModified;
         };
         if signed.ver <= have_ver {
             return EpReply::NotModified;
@@ -289,6 +422,8 @@ where
             EpRequest::KeysetGet { .. } => self.keyset(id, &rec, &bundle).await,
             EpRequest::PolicyGet { have_ver } => self.policy_get(&rec, have_ver),
             EpRequest::PolicyAck { ver } => self.policy_ack(id, &rec, ver).await,
+            EpRequest::CertRenew { csr } => self.cert(id, &rec, &bundle, &csr).await,
+            EpRequest::PeerLookup { addr } => self.peer(id, &rec, &bundle, &addr).await,
             EpRequest::SuspendAck => EpReply::StatusOk,
             _ => refuse(ErrorCode::UpstreamUnavailable, "not built yet"),
         }
@@ -317,7 +452,7 @@ mod tests {
     use http_body_util::BodyExt;
     use proto::admin::EndpointStatus;
     use proto::ep::RegisterReply;
-    use proto::regional::{KeysetReply, KeysetReq, RegisterReq};
+    use proto::regional::{CertReply, KeysetReply, KeysetReq, RegisterReq};
     use sha2::Sha256;
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
     use sqlx::PgPool;
@@ -376,6 +511,14 @@ mod tests {
     impl RegionalClient for Eki {
         async fn register(&self, _req: &RegisterReq) -> Result<RegisterReply, ErrorReply> {
             Err(ErrorReply::new(ErrorCode::UpstreamUnavailable, "unused"))
+        }
+
+        async fn cert(&self, _req: &CertReq) -> Result<CertReply, ErrorReply> {
+            Ok(CertReply {
+                cert: NEW_CERT.into(),
+                not_after: NEW_NOT_AFTER,
+                serial: NEW_SERIAL.into(),
+            })
         }
 
         async fn keyset(&self, req: &KeysetReq) -> Result<KeysetReply, ErrorReply> {
@@ -967,7 +1110,7 @@ mod tests {
     async fn bundle_unsigned() {
         let r = rig().await;
         let req = EpRequest::PolicyGet { have_ver: 0 };
-        assert_eq!(code(&ask(&r, req).await), ErrorCode::PolicyStale);
+        assert_eq!(ask(&r, req).await, EpReply::NotModified);
         clean(&r).await;
     }
 
@@ -1007,6 +1150,216 @@ mod tests {
         assert_eq!(code(&ask(&r, ack).await), ErrorCode::Suspended);
         assert_eq!(ask(&r, EpRequest::SuspendAck).await, EpReply::StatusOk);
         assert_eq!(acked(&r).await, 0);
+        clean(&r).await;
+    }
+
+    const NEW_CERT: &str = "new-cert";
+    const NEW_SERIAL: &str = "0c";
+    const NEW_NOT_AFTER: u64 = 99;
+    const FAR_BASE: u32 = 40_000;
+    const FAR_TENANT: &str = "T2";
+    const IDLE_S: u64 = 1800;
+    const GRANT_LIFE_S: u64 = 3600;
+
+    async fn far(r: &Rig, tenant: &str) -> (String, String) {
+        let n = FAR_BASE + NEXT.fetch_add(1, Ordering::Relaxed);
+        let id = format!("ep-{n}");
+        r.eps.add(&id, tenant, "0b").await.unwrap();
+        (id.clone(), common::addr::for_ep(&id).unwrap())
+    }
+
+    async fn drop_far(r: &Rig, id: &str) {
+        sqlx::query("DELETE FROM endpoints WHERE ep_id = $1")
+            .bind(id)
+            .execute(&r.pool)
+            .await
+            .unwrap();
+    }
+
+    fn pair(r: &Rig, far: &str, allow: bool) {
+        let mut b = sample(TENANT, VER);
+        b.groups.insert("a".into(), vec![r.ep.as_str().into()]);
+        b.groups.insert("b".into(), vec![far.into()]);
+        b.peers.push(proto::policy::PeerRule {
+            from: "a".into(),
+            to: "b".into(),
+            allow,
+            idle_s: Some(IDLE_S),
+        });
+        r.bundles.put(b);
+    }
+
+    fn lookup(addr: &str) -> EpRequest {
+        EpRequest::PeerLookup { addr: addr.into() }
+    }
+
+    #[tokio::test]
+    async fn peer_ok() {
+        let r = rig().await;
+        let (id, addr) = far(&r, TENANT).await;
+        pair(&r, &id, true);
+        match ask(&r, lookup(&addr)).await {
+            EpReply::PeerOk {
+                ep_id,
+                tenant,
+                allow,
+                idle_s,
+                ..
+            } => {
+                assert_eq!(ep_id, id);
+                assert_eq!(tenant, TENANT);
+                assert!(allow);
+                assert_eq!(idle_s, Some(IDLE_S));
+            }
+            other => panic!("{other:?}"),
+        }
+        drop_far(&r, &id).await;
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn peer_no_rule() {
+        let r = rig().await;
+        let (id, addr) = far(&r, TENANT).await;
+        pair(&r, &id, false);
+        assert_eq!(code(&ask(&r, lookup(&addr)).await), ErrorCode::PeerDenied);
+        drop_far(&r, &id).await;
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn peer_unknown() {
+        let r = rig().await;
+        assert_eq!(code(&ask(&r, lookup("junk")).await), ErrorCode::PeerDenied);
+        let gone = common::addr::for_ep("ep-65000").unwrap();
+        assert_eq!(code(&ask(&r, lookup(&gone)).await), ErrorCode::PeerDenied);
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn peer_paused() {
+        let r = rig().await;
+        let (id, addr) = far(&r, TENANT).await;
+        pair(&r, &id, true);
+        r.eps
+            .set_status(&id, EndpointStatus::Suspended)
+            .await
+            .unwrap();
+        assert_eq!(code(&ask(&r, lookup(&addr)).await), ErrorCode::PeerDenied);
+        drop_far(&r, &id).await;
+        clean(&r).await;
+    }
+
+    fn grant(to_tenant: &str, from: &str, to: &str) -> proto::policy::Grant {
+        proto::policy::Grant {
+            to_tenant: to_tenant.into(),
+            from: from.into(),
+            to: to.into(),
+            expires: now_s() + GRANT_LIFE_S,
+        }
+    }
+
+    fn cross(r: &Rig, far: &str, both: bool) {
+        let mut mine = sample(TENANT, VER);
+        mine.groups.insert("a".into(), vec![r.ep.as_str().into()]);
+        mine.cross_tenant.push(grant(FAR_TENANT, "a", "b"));
+        r.bundles.put(mine);
+        let mut theirs = sample(FAR_TENANT, VER);
+        theirs.groups.insert("b".into(), vec![far.into()]);
+        if both {
+            theirs.cross_tenant.push(grant(TENANT, "b", "a"));
+        }
+        r.bundles.put(theirs);
+    }
+
+    #[tokio::test]
+    async fn peer_cross() {
+        let r = rig().await;
+        let (id, addr) = far(&r, FAR_TENANT).await;
+        cross(&r, &id, true);
+        assert!(matches!(
+            ask(&r, lookup(&addr)).await,
+            EpReply::PeerOk { .. }
+        ));
+        drop_far(&r, &id).await;
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn peer_one_grant() {
+        let r = rig().await;
+        let (id, addr) = far(&r, FAR_TENANT).await;
+        cross(&r, &id, false);
+        assert_eq!(code(&ask(&r, lookup(&addr)).await), ErrorCode::NoGrant);
+        drop_far(&r, &id).await;
+        clean(&r).await;
+    }
+
+    fn csr_for(cn: &str) -> String {
+        let key = rcgen::KeyPair::generate().unwrap();
+        let mut p = rcgen::CertificateParams::default();
+        p.distinguished_name.push(rcgen::DnType::CommonName, cn);
+        p.serialize_request(&key).unwrap().pem().unwrap()
+    }
+
+    async fn serial(r: &Rig) -> String {
+        sqlx::query_scalar("SELECT cert_serial FROM endpoints WHERE ep_id = $1")
+            .bind(r.ep.as_str())
+            .fetch_one(&r.pool)
+            .await
+            .unwrap()
+    }
+
+    async fn events(r: &Rig, event: &str) -> i64 {
+        sqlx::query_scalar("SELECT count(*) FROM audit WHERE ep_id = $1 AND event = $2")
+            .bind(r.ep.as_str())
+            .bind(event)
+            .fetch_one(&r.pool)
+            .await
+            .unwrap()
+    }
+
+    #[tokio::test]
+    async fn cert_ok() {
+        let r = rig().await;
+        let csr = csr_for(r.ep.as_str());
+        match ask(&r, EpRequest::CertRenew { csr }).await {
+            EpReply::CertOk { cert, not_after } => {
+                assert_eq!(cert, NEW_CERT);
+                assert_eq!(not_after, NEW_NOT_AFTER);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(serial(&r).await, NEW_SERIAL);
+        assert_eq!(events(&r, "cert.renew").await, 1);
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn cert_other_name() {
+        let r = rig().await;
+        let csr = csr_for("ep-0001");
+        assert_eq!(
+            code(&ask(&r, EpRequest::CertRenew { csr }).await),
+            ErrorCode::CsrMismatch
+        );
+        assert_eq!(serial(&r).await, "0a");
+        assert_eq!(events(&r, "cert.denied").await, 1);
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn cert_paused() {
+        let r = rig().await;
+        r.eps
+            .set_status(r.ep.as_str(), EndpointStatus::Suspended)
+            .await
+            .unwrap();
+        let csr = csr_for(r.ep.as_str());
+        assert_eq!(
+            code(&ask(&r, EpRequest::CertRenew { csr }).await),
+            ErrorCode::Suspended
+        );
         clean(&r).await;
     }
 }

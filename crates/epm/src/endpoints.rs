@@ -63,6 +63,19 @@ pub trait EndpointStore {
         ep_id: &str,
         ver: u64,
     ) -> impl Future<Output = Result<(), EndpointError>> + Send;
+
+    fn audit(
+        &self,
+        ep_id: &str,
+        event: &str,
+        detail: &str,
+    ) -> impl Future<Output = Result<(), EndpointError>> + Send;
+
+    fn set_serial(
+        &self,
+        ep_id: &str,
+        serial: &str,
+    ) -> impl Future<Output = Result<(), EndpointError>> + Send;
 }
 
 #[derive(Clone)]
@@ -142,6 +155,24 @@ impl EndpointStore for PgEndpoints {
     async fn touch(&self, ep_id: &str) -> Result<(), EndpointError> {
         sqlx::query("UPDATE endpoints SET last_seen = now() WHERE ep_id = $1")
             .bind(ep_id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+    async fn audit(&self, ep_id: &str, event: &str, detail: &str) -> Result<(), EndpointError> {
+        sqlx::query("INSERT INTO audit (ep_id, event, detail) VALUES ($1, $2, $3)")
+            .bind(ep_id)
+            .bind(event)
+            .bind(detail)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn set_serial(&self, ep_id: &str, serial: &str) -> Result<(), EndpointError> {
+        sqlx::query("UPDATE endpoints SET cert_serial = $2 WHERE ep_id = $1")
+            .bind(ep_id)
+            .bind(serial)
             .execute(&self.pool)
             .await?;
         Ok(())

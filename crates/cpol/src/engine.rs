@@ -147,6 +147,7 @@ mod tests {
             ep_id: "ep-a".into(),
             action,
             peer_ep: peer.map(str::to_string),
+            peer_tenant: None,
         }
     }
 

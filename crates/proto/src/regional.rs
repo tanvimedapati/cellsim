@@ -7,6 +7,8 @@ pub const CELL_CONTROL: &str = "/cell/v1/control";
 pub const BUNDLE_KEY_PREFIX: &str = "bundle:";
 pub const POLICY_CHANNEL_PREFIX: &str = "policy:";
 pub const CONTROL_CHANNEL: &str = "ctl";
+pub const GW_CERTS: &str = "/gw/v1/certs";
+pub const RCP_CERTS_SIGN: &str = "/rcp/v1/certs/sign";
 
 use crate::ep::Device;
 use serde::{Deserialize, Serialize};
@@ -118,6 +120,18 @@ pub struct Telemetry {
     pub counters: BTreeMap<String, u64>,
 }
 
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CertReq {
+    pub ep_id: String,
+    pub csr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CertReply {
+    pub cert: String,
+    pub not_after: u64,
+    pub serial: String,
+}
 #[cfg(test)]
 mod tests {
     use super::*;

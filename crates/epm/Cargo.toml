@@ -26,6 +26,7 @@ tokio-rustls.workspace = true
 time.workspace = true
 serde.workspace = true
 futures-util.workspace = true
+x509-parser.workspace = true
 
 [dev-dependencies]
 http-body-util.workspace = true

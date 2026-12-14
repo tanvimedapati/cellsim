@@ -118,6 +118,7 @@ mod tests {
             ep_id: "ep-0001".into(),
             action: Action::Auth,
             peer_ep: None,
+            peer_tenant: None,
         }
     }
 

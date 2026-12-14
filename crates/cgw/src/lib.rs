@@ -11,7 +11,9 @@ use axum::Router;
 use common::client::HttpClient;
 use common::metrics::{result_of, Dir, Meter, OK, REFUSED};
 use proto::error::{ErrorCode, ErrorReply};
-use proto::regional::{EKI_KEYSETS, GW_KEYSETS, GW_REGISTER, RCP_REGISTER};
+use proto::regional::{
+    EKI_KEYSETS, GW_CERTS, GW_KEYSETS, GW_REGISTER, RCP_CERTS_SIGN, RCP_REGISTER,
+};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -68,6 +70,10 @@ async fn register(State(g): State<Arc<Gateway>>, body: Bytes) -> Response {
     g.forward("gw.register", &g.rcp, RCP_REGISTER, body).await
 }
 
+async fn certs(State(g): State<Arc<Gateway>>, body: Bytes) -> Response {
+    g.forward("gw.certs", &g.rcp, RCP_CERTS_SIGN, body).await
+}
+
 async fn keysets(State(g): State<Arc<Gateway>>, body: Bytes) -> Response {
     g.forward("gw.keysets", &g.eki, EKI_KEYSETS, body).await
 }
@@ -75,6 +81,7 @@ async fn keysets(State(g): State<Arc<Gateway>>, body: Bytes) -> Response {
 pub fn router(gateway: Arc<Gateway>) -> Router {
     Router::new()
         .route(GW_REGISTER, post(register))
+        .route(GW_CERTS, post(certs))
         .route(GW_KEYSETS, post(keysets))
         .with_state(gateway)
 }

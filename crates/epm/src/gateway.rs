@@ -3,13 +3,16 @@ use common::client::HttpClient;
 use common::metrics::{result_of, Dir, Meter};
 use proto::ep::RegisterReply;
 use proto::error::ErrorReply;
-use proto::regional::{KeysetReply, KeysetReq, RegisterReq, GW_KEYSETS, GW_REGISTER};
+use proto::regional::{
+    CertReply, CertReq, KeysetReply, KeysetReq, RegisterReq, GW_CERTS, GW_KEYSETS, GW_REGISTER,
+};
 use serde::de::DeserializeOwned;
 use serde::Serialize;
 use std::time::Instant;
 
 const REGISTER: &str = "register";
 const KEYSET: &str = "keyset";
+const CERT: &str = "cert";
 
 pub struct GatewayClient {
     http: HttpClient,
@@ -47,6 +50,10 @@ impl RegionalClient for GatewayClient {
 
     async fn keyset(&self, req: &KeysetReq) -> Result<KeysetReply, ErrorReply> {
         self.forward(KEYSET, GW_KEYSETS, req).await
+    }
+
+    async fn cert(&self, req: &CertReq) -> Result<CertReply, ErrorReply> {
+        self.forward(CERT, GW_CERTS, req).await
     }
 }
 

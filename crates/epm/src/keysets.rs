@@ -41,6 +41,13 @@ where
     V: KeyVerifier + Send + Sync,
     L: KeyLedger + Send + Sync,
 {
+    pub async fn renew(
+        &self,
+        req: &proto::regional::CertReq,
+    ) -> Result<proto::regional::CertReply, ErrorReply> {
+        self.regional.cert(req).await
+    }
+
     pub fn new(
         regional: R,
         verifier: V,

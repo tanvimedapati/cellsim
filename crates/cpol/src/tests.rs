@@ -132,6 +132,7 @@ fn call(tenant: &str, status: EndpointStatus, action: Action) -> Vec<u8> {
             ep_id: EP.into(),
             action,
             peer_ep: None,
+            peer_tenant: None,
         },
         facts: Facts {
             enrolled: true,

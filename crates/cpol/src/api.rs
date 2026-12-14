@@ -65,6 +65,12 @@ async fn decide_route<N: Notify + 'static>(
         None => Decision::deny(ErrorCode::PolicyStale, NO_VERSION),
         Some(held) => {
             let f = &call.facts;
+            let peer = call
+                .req
+                .peer_tenant
+                .as_deref()
+                .filter(|t| *t != call.req.tenant)
+                .and_then(|t| api.store.get(t));
             let ctx = Ctx {
                 now_s: (api.clock)(),
                 enrolled: f.enrolled,
@@ -74,7 +80,7 @@ async fn decide_route<N: Notify + 'static>(
                 old_set_used_up: f.old_set_used_up,
                 csr_matches: f.csr_matches,
                 offline_s: f.offline_s,
-                peer_bundle: None,
+                peer_bundle: peer.as_ref().map(|h| &h.bundle),
             };
             decide(&held.bundle, &call.req, &ctx)
         }

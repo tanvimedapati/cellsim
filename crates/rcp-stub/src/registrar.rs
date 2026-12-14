@@ -6,7 +6,7 @@ use crate::tokens::TokenStore;
 use proto::admin::EndpointStatus;
 use proto::ep::RegisterReply;
 use proto::error::ErrorCode;
-use proto::regional::{ControlKind, RegisterReq};
+use proto::regional::{CertReply, CertReq, ControlKind, RegisterReq};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -23,6 +23,8 @@ pub enum RegError {
     Cell(#[from] ControlError),
     #[error("unknown endpoint")]
     Unknown,
+    #[error("suspended")]
+    Suspended,
 }
 
 impl RegError {
@@ -30,6 +32,7 @@ impl RegError {
         match self {
             RegError::Token(c) => *c,
             RegError::Unknown => ErrorCode::UnknownEndpoint,
+            RegError::Suspended => ErrorCode::Suspended,
             RegError::Ca(CaError::Cert(_)) => ErrorCode::CsrMismatch,
             RegError::Ca(_) | RegError::Cell(_) => ErrorCode::UpstreamUnavailable,
         }
@@ -106,6 +109,21 @@ impl<C: Control> Registrar<C> {
         Ok(self
             .control
             .send(ControlKind::PolicyChanged, tenant, None, Some(ver))?)
+    }
+
+    pub fn renew(&self, req: &CertReq, now_s: u64) -> Result<CertReply, RegError> {
+        let mut all = self.lock();
+        let ep = all.get_mut(&req.ep_id).ok_or(RegError::Unknown)?;
+        if ep.status != EndpointStatus::Active {
+            return Err(RegError::Suspended);
+        }
+        let issued = self.ca.issue(&req.csr, &req.ep_id, now_s)?;
+        ep.serial = issued.serial.clone();
+        Ok(CertReply {
+            cert: issued.cert_pem,
+            not_after: issued.not_after,
+            serial: issued.serial,
+        })
     }
 
     pub fn register(&self, req: &RegisterReq, now_s: u64) -> Result<RegisterReply, RegError> {
@@ -338,5 +356,44 @@ mod tests {
         assert_eq!(wins, 1);
         assert_eq!(rec.log.lock().unwrap().len(), 1);
         assert_eq!(r.count(), 1);
+    }
+
+    fn enrolled(r: &Registrar<Rec>) -> String {
+        let t = token(r);
+        r.register(&req(&t, &csr()), NOW).unwrap().ep_id
+    }
+
+    fn renewal(ep: &str) -> CertReq {
+        CertReq {
+            ep_id: ep.into(),
+            csr: csr(),
+        }
+    }
+
+    #[test]
+    fn renewed() {
+        let r = reg(Rec::default());
+        let ep = enrolled(&r);
+        let before = r.endpoint(&ep).unwrap().serial;
+        let out = r.renew(&renewal(&ep), NOW + LIFE / 2).unwrap();
+        assert!(out.cert.contains("BEGIN CERTIFICATE"));
+        assert_ne!(out.serial, before);
+        assert_eq!(r.endpoint(&ep).unwrap().serial, out.serial);
+    }
+
+    #[test]
+    fn renew_paused() {
+        let r = reg(Rec::default());
+        let ep = enrolled(&r);
+        r.set_status(&ep, EndpointStatus::Suspended).unwrap();
+        let out = r.renew(&renewal(&ep), NOW);
+        assert!(matches!(out, Err(RegError::Suspended)));
+    }
+
+    #[test]
+    fn renew_unknown() {
+        let r = reg(Rec::default());
+        let out = r.renew(&renewal("ep-9999"), NOW);
+        assert!(matches!(out, Err(RegError::Unknown)));
     }
 }

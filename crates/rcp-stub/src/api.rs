@@ -10,7 +10,7 @@ use proto::admin::{EndpointStatus, EndpointView, PolicyChange, TokenReply, Token
 use proto::ep::RegisterReply;
 use proto::error::{ErrorCode, ErrorReply};
 use proto::policy::SignedBundle;
-use proto::regional::RegisterReq;
+use proto::regional::{CertReply, CertReq, RegisterReq};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -54,6 +54,7 @@ pub fn router<C: Control + 'static>(app: Arc<App<C>>) -> Router {
     Router::new()
         .route("/rcp/v1/tokens", post(tokens::<C>))
         .route("/rcp/v1/register", post(register::<C>))
+        .route("/rcp/v1/certs/sign", post(certs::<C>))
         .route("/rcp/v1/policy/{tenant}", get(bundle::<C>).put(change::<C>))
         .route("/rcp/v1/endpoints/{ep}/suspend", post(suspend::<C>))
         .route("/rcp/v1/endpoints/{ep}/resume", post(resume::<C>))
@@ -77,6 +78,13 @@ async fn register<C: Control + 'static>(
     Json(q): Json<RegisterReq>,
 ) -> Result<Json<RegisterReply>, Failure> {
     Ok(Json(a.reg.register(&q, (a.clock)())?))
+}
+
+async fn certs<C: Control + 'static>(
+    State(a): State<Arc<App<C>>>,
+    Json(q): Json<CertReq>,
+) -> Result<Json<CertReply>, Failure> {
+    Ok(Json(a.reg.renew(&q, (a.clock)())?))
 }
 
 #[derive(Deserialize)]

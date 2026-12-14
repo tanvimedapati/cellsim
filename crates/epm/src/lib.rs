@@ -1,5 +1,6 @@
 pub mod auth;
 pub mod bundles;
+pub mod csr;
 #[cfg(test)]
 mod e2e;
 pub mod endpoints;

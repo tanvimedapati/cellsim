@@ -116,6 +116,7 @@ pub struct DecideReq {
     pub ep_id: String,
     pub action: Action,
     pub peer_ep: Option<String>,
+    pub peer_tenant: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

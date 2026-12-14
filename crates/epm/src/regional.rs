@@ -1,6 +1,6 @@
 use proto::ep::RegisterReply;
-use proto::error::ErrorReply;
-use proto::regional::{KeysetReply, KeysetReq, RegisterReq};
+use proto::error::{ErrorCode, ErrorReply};
+use proto::regional::{CertReply, CertReq, KeysetReply, KeysetReq, RegisterReq};
 use std::future::Future;
 
 pub trait RegionalClient {
@@ -13,4 +13,13 @@ pub trait RegionalClient {
         &self,
         req: &KeysetReq,
     ) -> impl Future<Output = Result<KeysetReply, ErrorReply>> + Send;
+
+    fn cert(&self, _req: &CertReq) -> impl Future<Output = Result<CertReply, ErrorReply>> + Send {
+        async {
+            Err(ErrorReply::new(
+                ErrorCode::UpstreamUnavailable,
+                "not supported",
+            ))
+        }
+    }
 }
