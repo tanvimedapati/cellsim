@@ -9,7 +9,7 @@ BIN=$ROOT/target/release
 PG="psql -h 127.0.0.1 -p 18732 -U cellsim cell"
 REDIS="redis-cli -p 18733"
 SAMPLE_EVERY=60
-PORTS="18711 18712 18714 18715 18716"
+PORTS="18711 18712 18713 18714 18715 18716"
 cd "$ROOT" || exit 1
 mkdir -p "$OUT" "$RUN/old"
 
@@ -27,7 +27,7 @@ $PG -q -c "TRUNCATE audit, kauth, key_sets, endpoints, policy_bundles RESTART ID
 $REDIS FLUSHALL > /dev/null || exit 1
 
 cp "$CFG" "$OUT/config.toml"
-for p in rcp-stub eki-stub cgw epm; do
+for p in rcp-stub eki-stub cpol cgw epm; do
   nohup "$BIN/$p" "$CFG" > "$OUT/$p.log" 2>&1 &
   echo "$p $!" >> "$RUN/pids"
   sleep 2

@@ -14,6 +14,7 @@ use epm::handler::CellHandler;
 use epm::keysets::KeysetService;
 use epm::ledger::PgLedger;
 use epm::nonce::RedisNonceStore;
+use epm::policy::Policy;
 use epm::push::Registry;
 use epm::register::RegisterHandler;
 use epm::subscriber::Subscriber;
@@ -99,7 +100,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         bundles.clone(),
         now_s,
         cfg.auth.nonce_ttl_s,
-    );
+    )
+    .with_policy(Policy::remote(
+        HttpClient::plain(SocketAddr::from((GATEWAY_IP, cfg.ports.cpol)), GATEWAY_WAIT),
+        cfg.policy.cpol_fallback_s,
+        now_s,
+    ));
     let registry = Registry::default();
     let public = String::from_utf8(read(Path::new(&cfg.tls.dir), POLICY_PUB)?)?;
     let subscriber = Subscriber::connect(

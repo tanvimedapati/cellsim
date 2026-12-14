@@ -10,6 +10,7 @@ pub mod handler;
 pub mod keysets;
 pub mod ledger;
 pub mod nonce;
+pub mod policy;
 pub mod push;
 pub mod regional;
 pub mod register;

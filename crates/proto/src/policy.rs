@@ -1,3 +1,4 @@
+use crate::admin::EndpointStatus;
 use crate::error::ErrorCode;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
@@ -115,6 +116,23 @@ pub struct DecideReq {
     pub ep_id: String,
     pub action: Action,
     pub peer_ep: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Facts {
+    pub enrolled: bool,
+    pub status: EndpointStatus,
+    pub failures: u32,
+    pub sets_in_ttl: u32,
+    pub old_set_used_up: bool,
+    pub csr_matches: bool,
+    pub offline_s: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct DecideCall {
+    pub req: DecideReq,
+    pub facts: Facts,
 }
 
 #[cfg(test)]

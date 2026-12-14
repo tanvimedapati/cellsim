@@ -4,9 +4,7 @@ use cgw::{router, Gateway};
 use common::client::HttpClient;
 use common::config::Settings;
 use common::metrics;
-use common::pki::{
-    acceptor, read, CA_CERT, CELL_CERT, CELL_KEY, EPM_CERT, EPM_KEY, POLICY_PUB, REGIONAL_NAME,
-};
+use common::pki::{acceptor, read, CA_CERT, CELL_CERT, CELL_KEY, EPM_CERT, EPM_KEY, REGIONAL_NAME};
 use common::serve::{serve_tls, HANDSHAKE_TIMEOUT};
 use common::tls;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -52,13 +50,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let bus = RedisBus::connect(REDIS_HOST, cfg.db.redis_port)
         .await
         .map_err(|e| e.0)?;
-    let public = String::from_utf8(read(dir, POLICY_PUB)?)?;
-    let receiver = Receiver::new(
-        upstream(cfg.ports.rcp_stub)?,
-        bus,
-        public.trim().into(),
-        clock,
+    let cpol = HttpClient::plain(
+        SocketAddr::from((UPSTREAM_IP, cfg.ports.cpol)),
+        UPSTREAM_WAIT,
     );
+    let receiver = Receiver::new(cpol, bus, clock);
     let tls_in = acceptor(dir, CA_CERT, EPM_CERT, EPM_KEY, true)?;
     let control_addr = SocketAddr::from((BIND_IP, cfg.ports.cell_control));
     let control_listener = tokio::net::TcpListener::bind(control_addr).await?;

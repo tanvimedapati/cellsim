@@ -159,3 +159,13 @@ mod tests {
         assert_eq!(serde_json::to_value(&r).unwrap()["count"], 5);
     }
 }
+
+pub const CPOL_DECIDE: &str = "/v1/decide";
+pub const CPOL_BUNDLE: &str = "/v1/bundle";
+pub const CPOL_CHANGED: &str = "/v1/changed";
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolicyChangedNotice {
+    pub tenant: String,
+    pub ver: u64,
+}

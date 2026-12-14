@@ -50,6 +50,7 @@ renew_fraction = 0.8
 [policy]
 ack_target_s = 60
 offline_max_s = 3600
+cpol_fallback_s = 30
 
 [fleet]
 endpoints = 1000

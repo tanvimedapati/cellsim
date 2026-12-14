@@ -70,6 +70,7 @@ pub struct Cert {
 pub struct Policy {
     pub ack_target_s: u64,
     pub offline_max_s: u64,
+    pub cpol_fallback_s: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -5,13 +5,14 @@ use crate::failures::FailureCounter;
 use crate::keysets::KeysetService;
 use crate::ledger::KeyLedger;
 use crate::nonce::NonceStore;
+use crate::policy::Policy;
 use crate::push::Acks;
 use crate::regional::RegionalClient;
 use crate::session::Handler;
 use crate::verify::KeyVerifier;
 use common::ids::EpId;
 use common::metrics::Meter;
-use cpol::engine::{decide, Ctx};
+use cpol::engine::Ctx;
 use proto::admin::EndpointStatus;
 use proto::ep::{EpReply, EpRequest};
 use proto::error::{ErrorCode, ErrorReply};
@@ -29,6 +30,7 @@ pub struct CellHandler<E, F, N, V, L, B, R> {
     clock: fn() -> u64,
     challenge_retry_s: u64,
     acks: Arc<Acks>,
+    policy: Policy,
 }
 
 fn refuse(code: ErrorCode, msg: &str) -> EpReply {
@@ -63,7 +65,13 @@ where
             clock,
             challenge_retry_s,
             acks: Arc::new(Acks::default()),
+            policy: Policy::Local,
         }
+    }
+
+    pub fn with_policy(mut self, policy: Policy) -> Self {
+        self.policy = policy;
+        self
     }
 
     pub fn acks(&self) -> Arc<Acks> {
@@ -99,7 +107,7 @@ where
             action,
             peer_ep: None,
         };
-        let d = decide(bundle, &req, &ctx);
+        let d = self.policy.decide(bundle, &req, &ctx).await;
         if d.allow {
             return None;
         }
