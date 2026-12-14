@@ -74,6 +74,13 @@ pub struct Policy {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct Remote {
+    pub cell_id: String,
+    pub endpoints: u32,
+    pub tenant: String,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct Fleet {
     pub endpoints: u32,
     pub ramp_per_s: u32,
@@ -87,6 +94,7 @@ pub struct Targets {
     pub keyset_p99_ms: u64,
     pub register_p99_ms: u64,
     pub suspend_s: u64,
+    pub peer_p99_ms: u64,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -99,6 +107,11 @@ pub struct Checks {
     pub replay_endpoints: usize,
     pub replay_rounds: usize,
     pub replay_at_s: u64,
+    pub peer_at_s: u64,
+    pub peer_spread_s: u64,
+    pub peer_every_s: u64,
+    pub peer_other_group: String,
+    pub peer_cross_share: f64,
     pub reg_valid: usize,
     pub reg_per_s: u32,
     pub reg_reused: usize,
@@ -124,6 +137,7 @@ pub struct Settings {
     pub fleet: Fleet,
     pub targets: Targets,
     pub checks: Checks,
+    pub remote: Remote,
 }
 
 #[derive(Debug, thiserror::Error)]

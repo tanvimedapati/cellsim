@@ -10,6 +10,7 @@ const PERCENT: f64 = 100.0;
 const MS_PER_S: f64 = 1000.0;
 const AUTH: &str = "auth";
 const KEYSET: &str = "keyset.get";
+const PEER: &str = "peer.lookup";
 
 #[derive(Debug, Clone, Serialize)]
 pub struct CheckResult {
@@ -179,6 +180,72 @@ pub fn suspend(res: &Results, sent_ms: u64, count: usize, limit_s: u64) -> Check
     c
 }
 
+pub fn peers(res: &Results, t: &Targets) -> CheckResult {
+    let mut c = CheckResult::new(6, "peer lookup");
+    c.need(
+        "lookups",
+        format!("{} (need {})", res.peer_lookups, res.endpoints),
+        res.peer_lookups >= res.endpoints as u64,
+    );
+    c.need("wrong answers", res.peer_wrong, res.peer_wrong == 0);
+    c.need(
+        "allowed pairs answered ok",
+        res.peer_allowed_ok,
+        res.peer_allowed_ok > 0,
+    );
+    c.need(
+        "denied pairs refused",
+        res.peer_denied_ok,
+        res.peer_denied_ok > 0,
+    );
+    c.need(
+        "cross-cell lookups",
+        format!("{} of {}", res.peer_cross, res.peer_lookups),
+        res.peer_cross > 0,
+    );
+    c.need(
+        "cross-cell allowed answered ok",
+        res.peer_cross_allowed_ok,
+        res.peer_cross_allowed_ok > 0,
+    );
+    c.need(
+        "cross-cell denied refused",
+        res.peer_cross_denied_ok,
+        res.peer_cross_denied_ok > 0,
+    );
+    c.note("lookups skipped", res.peer_skipped);
+    let p99 = p99_ms(res, PEER);
+    c.need(
+        "lookup p99 ms",
+        format!("{:.1} (limit {})", p99.unwrap_or(f64::NAN), t.peer_p99_ms),
+        p99.is_some_and(|p| p < t.peer_p99_ms as f64),
+    );
+    c
+}
+
+pub fn certs(res: &Results) -> CheckResult {
+    let mut c = CheckResult::new(7, "certificate renewal");
+    c.need("renewals due in the run", res.cert_due, res.cert_due > 0);
+    c.need(
+        "renewed",
+        format!("{} of {}", res.renewed, res.cert_due),
+        res.renewed == res.cert_due,
+    );
+    c.need(
+        "renewed before expiry",
+        format!("{} of {}", res.renewed_in_time, res.renewed),
+        res.renewed_in_time == res.renewed,
+    );
+    c.need("renewals failed", res.renew_failed, res.renew_failed == 0);
+    c.need(
+        "open past old expiry",
+        format!("{} of {}", res.survived_expiry, res.expired_in_run),
+        res.survived_expiry == res.expired_in_run,
+    );
+    c.need("endpoints dead", res.dead, res.dead == 0);
+    c
+}
+
 pub struct Registration<'a> {
     pub burst: &'a BurstReport,
     pub reused: &'a [Option<ErrorCode>],
@@ -271,7 +338,25 @@ mod tests {
             suspended: 100,
             refused_after: 100,
             last_suspended_ms: Some(SENT + 800),
-            rows: vec![row("auth", 60.0), row("keyset.get", 40.0)],
+            peer_lookups: 1000,
+            peer_allowed_ok: 250,
+            peer_denied_ok: 750,
+            peer_wrong: 0,
+            peer_skipped: 0,
+            peer_cross: 100,
+            peer_cross_allowed_ok: 25,
+            peer_cross_denied_ok: 75,
+            cert_due: 1000,
+            renewed: 1000,
+            renewed_in_time: 1000,
+            renew_failed: 0,
+            expired_in_run: 1000,
+            survived_expiry: 1000,
+            rows: vec![
+                row("auth", 60.0),
+                row("keyset.get", 40.0),
+                row("peer.lookup", 30.0),
+            ],
         }
     }
 
@@ -453,5 +538,89 @@ mod tests {
         let line = steady(&good(), &settings().targets).line();
         assert!(line.starts_with("check 1 steady authentication: PASS"));
         assert!(line.contains("p99 ms"));
+    }
+
+    #[test]
+    fn peers_pass() {
+        assert!(peers(&good(), &settings().targets).pass);
+    }
+
+    #[test]
+    fn peers_wrong() {
+        let mut r = good();
+        r.peer_wrong = 1;
+        assert!(!peers(&r, &settings().targets).pass);
+    }
+
+    #[test]
+    fn peers_few() {
+        let mut r = good();
+        r.peer_lookups = 999;
+        assert!(!peers(&r, &settings().targets).pass);
+    }
+
+    #[test]
+    fn peers_one_sided() {
+        let mut r = good();
+        r.peer_denied_ok = 0;
+        assert!(!peers(&r, &settings().targets).pass);
+    }
+
+    #[test]
+    fn peers_slow() {
+        let mut r = good();
+        r.rows.retain(|x| x.kind != "peer.lookup");
+        r.rows.push(row("peer.lookup", 900.0));
+        assert!(!peers(&r, &settings().targets).pass);
+    }
+
+    #[test]
+    fn certs_pass() {
+        assert!(certs(&good()).pass);
+    }
+
+    #[test]
+    fn certs_none_due() {
+        let mut r = good();
+        r.cert_due = 0;
+        r.renewed = 0;
+        r.renewed_in_time = 0;
+        assert!(!certs(&r).pass);
+    }
+
+    #[test]
+    fn certs_missed() {
+        let mut r = good();
+        r.renewed = 999;
+        r.renewed_in_time = 999;
+        assert!(!certs(&r).pass);
+    }
+
+    #[test]
+    fn certs_late() {
+        let mut r = good();
+        r.renewed_in_time = 999;
+        assert!(!certs(&r).pass);
+    }
+
+    #[test]
+    fn certs_dropped() {
+        let mut r = good();
+        r.survived_expiry = 990;
+        assert!(!certs(&r).pass);
+    }
+
+    #[test]
+    fn peers_no_cross() {
+        let mut r = good();
+        r.peer_cross = 0;
+        assert!(!peers(&r, &settings().targets).pass);
+    }
+
+    #[test]
+    fn peers_cross_one_sided() {
+        let mut r = good();
+        r.peer_cross_allowed_ok = 0;
+        assert!(!peers(&r, &settings().targets).pass);
     }
 }

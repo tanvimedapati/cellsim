@@ -17,7 +17,7 @@ use proto::admin::EndpointStatus;
 use proto::ep::{EpReply, EpRequest};
 use proto::error::{ErrorCode, ErrorReply};
 use proto::policy::{Action, DecideReq, Decision, PolicyBundle};
-use proto::regional::CertReq;
+use proto::regional::{CertReq, PeerReq};
 use std::sync::Arc;
 
 const SESSION_BYTES: usize = 8;
@@ -162,6 +162,26 @@ where
         Err(EpReply::Error(reply))
     }
 
+    async fn far(&self, addr: &str) -> Result<(String, String), EpReply> {
+        if let Some(peer_id) = common::addr::ep_of(addr) {
+            return match self.endpoints.get(&peer_id).await {
+                Ok(Some(p)) if p.status == EndpointStatus::Active => Ok((peer_id, p.tenant)),
+                Ok(_) => Err(refuse(ErrorCode::PeerDenied, "peer not reachable")),
+                Err(e) => Err(refuse(ErrorCode::UpstreamUnavailable, &e.0)),
+            };
+        }
+        if common::addr::remote_index(addr).is_none() {
+            return Err(refuse(ErrorCode::PeerDenied, "unknown address"));
+        }
+        let req = PeerReq {
+            addr: addr.to_string(),
+        };
+        match self.keysets.far_peer(&req).await {
+            Ok(info) => Ok((info.ep_id, info.tenant)),
+            Err(e) => Err(EpReply::Error(e)),
+        }
+    }
+
     async fn peer_inner(
         &self,
         id: &str,
@@ -169,15 +189,11 @@ where
         bundle: &PolicyBundle,
         addr: &str,
     ) -> EpReply {
-        let Some(peer_id) = common::addr::ep_of(addr) else {
-            return refuse(ErrorCode::PeerDenied, "unknown address");
+        let (peer_id, far_tenant) = match self.far(addr).await {
+            Ok(found) => found,
+            Err(denied) => return denied,
         };
-        let far = match self.endpoints.get(&peer_id).await {
-            Ok(Some(p)) if p.status == EndpointStatus::Active => p,
-            Ok(_) => return refuse(ErrorCode::PeerDenied, "peer not reachable"),
-            Err(e) => return refuse(ErrorCode::UpstreamUnavailable, &e.0),
-        };
-        let asked = Some((peer_id.as_str(), far.tenant.as_str()));
+        let asked = Some((peer_id.as_str(), far_tenant.as_str()));
         match self
             .decision(
                 id,
@@ -196,7 +212,7 @@ where
             Ok(d) => EpReply::PeerOk {
                 ike_id: peer_id.clone(),
                 ep_id: peer_id,
-                tenant: far.tenant,
+                tenant: far_tenant,
                 addr: addr.to_string(),
                 allow: true,
                 idle_s: d.obligations.idle_s,
@@ -452,7 +468,7 @@ mod tests {
     use http_body_util::BodyExt;
     use proto::admin::EndpointStatus;
     use proto::ep::RegisterReply;
-    use proto::regional::{CertReply, KeysetReply, KeysetReq, RegisterReq};
+    use proto::regional::{CertReply, KeysetReply, KeysetReq, PeerInfo, PeerReq, RegisterReq};
     use sha2::Sha256;
     use sqlx::postgres::{PgConnectOptions, PgPoolOptions};
     use sqlx::PgPool;
@@ -511,6 +527,17 @@ mod tests {
     impl RegionalClient for Eki {
         async fn register(&self, _req: &RegisterReq) -> Result<RegisterReply, ErrorReply> {
             Err(ErrorReply::new(ErrorCode::UpstreamUnavailable, "unused"))
+        }
+
+        async fn peer(&self, req: &PeerReq) -> Result<PeerInfo, ErrorReply> {
+            match common::addr::remote_index(&req.addr) {
+                Some(k) if k < REMOTE_COUNT => Ok(PeerInfo {
+                    ep_id: common::addr::remote_id(k),
+                    tenant: TENANT.into(),
+                    cell: "cell-2".into(),
+                }),
+                _ => Err(ErrorReply::new(ErrorCode::PeerDenied, "unknown")),
+            }
         }
 
         async fn cert(&self, _req: &CertReq) -> Result<CertReply, ErrorReply> {
@@ -1153,6 +1180,7 @@ mod tests {
         clean(&r).await;
     }
 
+    const REMOTE_COUNT: u32 = 10;
     const NEW_CERT: &str = "new-cert";
     const NEW_SERIAL: &str = "0c";
     const NEW_NOT_AFTER: u64 = 99;
@@ -1360,6 +1388,54 @@ mod tests {
             code(&ask(&r, EpRequest::CertRenew { csr }).await),
             ErrorCode::Suspended
         );
+        clean(&r).await;
+    }
+
+    fn remote_pair(r: &Rig, k: u32, allow: bool) {
+        let mut b = sample(TENANT, VER);
+        b.groups.insert("a".into(), vec![r.ep.as_str().into()]);
+        b.groups
+            .insert("b".into(), vec![common::addr::remote_id(k)]);
+        b.peers.push(proto::policy::PeerRule {
+            from: "a".into(),
+            to: "b".into(),
+            allow,
+            idle_s: None,
+        });
+        r.bundles.put(b);
+    }
+
+    #[tokio::test]
+    async fn far_ok() {
+        let r = rig().await;
+        remote_pair(&r, 3, true);
+        let addr = common::addr::for_remote(3).unwrap();
+        match ask(&r, lookup(&addr)).await {
+            EpReply::PeerOk { ep_id, tenant, .. } => {
+                assert_eq!(ep_id, "rep-0003");
+                assert_eq!(tenant, TENANT);
+            }
+            other => panic!("{other:?}"),
+        }
+        assert_eq!(events(&r, "peer.ok").await, 1);
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn far_no_rule() {
+        let r = rig().await;
+        remote_pair(&r, 3, false);
+        let addr = common::addr::for_remote(3).unwrap();
+        assert_eq!(code(&ask(&r, lookup(&addr)).await), ErrorCode::PeerDenied);
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn far_unknown() {
+        let r = rig().await;
+        remote_pair(&r, 3, true);
+        let addr = common::addr::for_remote(REMOTE_COUNT).unwrap();
+        assert_eq!(code(&ask(&r, lookup(&addr)).await), ErrorCode::PeerDenied);
         clean(&r).await;
     }
 }

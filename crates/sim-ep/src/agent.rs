@@ -1,7 +1,10 @@
+use crate::identity::new_identity_for;
 use crate::keyring::KeyRing;
 use crate::link::{now_ms, Link, LinkError};
+use crate::peers::Far;
 use crate::policy::LocalPolicy;
 use crate::recorder::{self, Recorder};
+use crate::store;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use common::metrics::{result_of, Dir, Meter};
@@ -11,6 +14,7 @@ use hmac::{Hmac, Mac};
 use proto::ep::{EpPush, EpReply, EpRequest, KeysetReason};
 use proto::error::ErrorCode;
 use sha2::Sha256;
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -19,6 +23,7 @@ use time::OffsetDateTime;
 
 const AGENT_VER: &str = "sim-0.1";
 const MODULE: &str = "sim-ep";
+const RENEW_RETRY: Duration = Duration::from_secs(30);
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
@@ -49,6 +54,17 @@ pub struct Stats {
     pub took: Vec<Duration>,
     pub last_keys_left: Option<u32>,
     pub last_error: Option<String>,
+    pub peer_lookups: u64,
+    pub peer_allowed_ok: u64,
+    pub peer_denied_ok: u64,
+    pub peer_wrong: u64,
+    pub peer_skipped: u64,
+    pub peer_cross: u64,
+    pub peer_cross_allowed_ok: u64,
+    pub peer_cross_denied_ok: u64,
+    pub renewed: u64,
+    pub renew_failed: u64,
+    pub renewed_at_s: Option<u64>,
 }
 
 impl Stats {
@@ -57,7 +73,31 @@ impl Stats {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct PeerPlan {
+    pub first: Duration,
+    pub every: Duration,
+    pub dir: PathBuf,
+    pub far: Far,
+    pub expect_allow: bool,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct RenewPlan {
+    pub at_s: u64,
+    pub not_after_s: u64,
+}
+
+#[derive(Debug, Clone)]
+pub struct Renewed {
+    pub cert_pem: String,
+    pub key_pem: String,
+    pub not_after_s: u64,
+}
+
 pub struct Settings {
+    pub peer: Option<PeerPlan>,
+    pub renew: Option<RenewPlan>,
     pub ep_id: String,
     pub kek: [u8; KEY_LEN],
     pub threshold: u32,
@@ -78,6 +118,7 @@ pub struct Agent {
     server_ver: u64,
     tried_ver: u64,
     suspended: bool,
+    pub renewed: Option<Renewed>,
     pub on_ack: Option<Arc<AtomicU64>>,
     pub on_suspend: Option<Arc<AtomicU64>>,
     pub stats: Stats,
@@ -117,6 +158,7 @@ impl Agent {
             server_ver: 0,
             tried_ver: 0,
             suspended: false,
+            renewed: None,
             on_ack: None,
             on_suspend: None,
             stats: Stats::default(),
@@ -249,6 +291,82 @@ impl Agent {
                 Ok(())
             }
             EpPush::Reauth { .. } => Ok(()),
+        }
+    }
+
+    async fn peer_round(&mut self) {
+        let Some(plan) = self.cfg.peer.clone() else {
+            return;
+        };
+        let found = match plan.far {
+            Far::Local(t) => store::load(&plan.dir, t).and_then(|s| {
+                let addr = common::addr::for_ep(&s.ep_id)?;
+                Some((addr, s.ep_id))
+            }),
+            Far::Remote(k) => {
+                common::addr::for_remote(k as u32).map(|a| (a, common::addr::remote_id(k as u32)))
+            }
+        };
+        let Some((addr, far_id)) = found else {
+            self.stats.peer_skipped += 1;
+            return;
+        };
+        let meter = Meter::new(MODULE);
+        meter.request(recorder::PEER, Dir::Fwd, common::metrics::OK);
+        let started = Instant::now();
+        let out = self
+            .link
+            .ask(EpRequest::PeerLookup { addr }, self.cfg.step_wait)
+            .await;
+        let took = started.elapsed();
+        let right = match (&out, plan.expect_allow) {
+            (Ok(EpReply::PeerOk { ep_id, allow, .. }), true) => *allow && *ep_id == far_id,
+            (Ok(EpReply::Error(e)), false) => e.code == ErrorCode::PeerDenied,
+            _ => false,
+        };
+        self.rec.record(recorder::PEER, took, right);
+        meter.request(recorder::PEER, Dir::FwdReply, result_of(right));
+        meter.timed(recorder::PEER, took);
+        self.stats.peer_lookups += 1;
+        match (right, plan.expect_allow) {
+            (true, true) => self.stats.peer_allowed_ok += 1,
+            (true, false) => self.stats.peer_denied_ok += 1,
+            (false, _) => self.stats.peer_wrong += 1,
+        }
+        if matches!(plan.far, Far::Remote(_)) {
+            self.stats.peer_cross += 1;
+            match (right, plan.expect_allow) {
+                (true, true) => self.stats.peer_cross_allowed_ok += 1,
+                (true, false) => self.stats.peer_cross_denied_ok += 1,
+                (false, _) => {}
+            }
+        }
+    }
+
+    async fn renew_cert(&mut self) -> bool {
+        let Ok(ident) = new_identity_for(&self.cfg.ep_id) else {
+            self.stats.renew_failed += 1;
+            return false;
+        };
+        let req = EpRequest::CertRenew {
+            csr: ident.csr_pem.clone(),
+        };
+        let out = self.ask(recorder::CERT, req).await;
+        match out {
+            Ok(EpReply::CertOk { cert, not_after }) => {
+                self.renewed = Some(Renewed {
+                    cert_pem: cert,
+                    key_pem: ident.key_pem,
+                    not_after_s: not_after,
+                });
+                self.stats.renewed += 1;
+                self.stats.renewed_at_s = Some(now_s());
+                true
+            }
+            _ => {
+                self.stats.renew_failed += 1;
+                false
+            }
         }
     }
 
@@ -426,6 +544,11 @@ impl Agent {
         let start = tokio::time::Instant::now();
         let mut next_auth = start;
         let mut next_ping = start + self.ping_every;
+        let mut next_peer = self.cfg.peer.as_ref().map(|p| start + p.first);
+        let mut next_renew = self
+            .cfg
+            .renew
+            .map(|r| start + Duration::from_secs(r.at_s.saturating_sub(now_s())));
         let mut left = rounds;
         while left > 0 && !self.suspended {
             while let Some(p) = self.link.take_push() {
@@ -434,11 +557,14 @@ impl Agent {
             if self.suspended {
                 break;
             }
-            let wake = if self.ping_every.is_zero() {
+            let mut wake = if self.ping_every.is_zero() {
                 next_auth
             } else {
                 next_auth.min(next_ping)
             };
+            for due in [next_peer, next_renew].into_iter().flatten() {
+                wake = wake.min(due);
+            }
             if until.is_some_and(|u| wake >= u) {
                 break;
             }
@@ -456,6 +582,18 @@ impl Agent {
                 tick(&self.stats);
                 next_auth += self.auth_every;
                 left -= 1;
+            }
+            if let Some(due) = next_peer.filter(|d| now >= *d) {
+                self.peer_round().await;
+                let every = self.cfg.peer.as_ref().map(|p| p.every);
+                next_peer = every.map(|e| due + e);
+            }
+            if next_renew.is_some_and(|d| now >= d) {
+                next_renew = if self.renew_cert().await {
+                    None
+                } else {
+                    Some(now + RENEW_RETRY)
+                };
             }
             if !self.ping_every.is_zero() && now >= next_ping {
                 let _ = self.ping().await;

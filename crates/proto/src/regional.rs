@@ -1,5 +1,7 @@
 pub const GW_REGISTER: &str = "/gw/v1/register";
 pub const GW_KEYSETS: &str = "/gw/v1/keysets";
+pub const GW_PEERS: &str = "/gw/v1/peers";
+pub const RCP_PEERS: &str = "/rcp/v1/peers/lookup";
 pub const RCP_REGISTER: &str = "/rcp/v1/register";
 pub const EKI_KEYSETS: &str = "/eki/v1/keysets";
 pub const RCP_POLICY: &str = "/rcp/v1/policy";
@@ -182,4 +184,16 @@ pub const CPOL_CHANGED: &str = "/v1/changed";
 pub struct PolicyChangedNotice {
     pub tenant: String,
     pub ver: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeerReq {
+    pub addr: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct PeerInfo {
+    pub ep_id: String,
+    pub tenant: String,
+    pub cell: String,
 }

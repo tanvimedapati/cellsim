@@ -233,6 +233,8 @@ fn agent_settings(c: &Cell) -> AgentSettings {
         step_wait: WAIT,
         auth_every: Some(FAST),
         policy_pub: common::sign::public_hex(&POLICY_SEED),
+        peer: None,
+        renew: None,
     }
 }
 

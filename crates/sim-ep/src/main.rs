@@ -168,6 +168,8 @@ async fn single(a: &[String]) -> Result<(), Fail> {
         step_wait: WAIT,
         auth_every: every.map(Duration::from_secs),
         policy_pub: fleet::policy_pub(&cfg),
+        peer: None,
+        renew: None,
     };
     let mut agent = Agent::new(settings, link);
     agent

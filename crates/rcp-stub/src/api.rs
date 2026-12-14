@@ -1,4 +1,5 @@
 use crate::control::Control;
+use crate::peers::Peers;
 use crate::policy::PolicyAuthor;
 use crate::registrar::{RegError, Registrar};
 use axum::extract::{Path, Query, State};
@@ -10,7 +11,7 @@ use proto::admin::{EndpointStatus, EndpointView, PolicyChange, TokenReply, Token
 use proto::ep::RegisterReply;
 use proto::error::{ErrorCode, ErrorReply};
 use proto::policy::SignedBundle;
-use proto::regional::{CertReply, CertReq, RegisterReq};
+use proto::regional::{CertReply, CertReq, PeerInfo, PeerReq, RegisterReq, RCP_PEERS};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -18,6 +19,7 @@ pub struct App<C> {
     pub reg: Registrar<C>,
     pub author: PolicyAuthor,
     pub clock: fn() -> u64,
+    pub peers: Peers,
 }
 
 pub struct Failure(ErrorCode, String);
@@ -54,6 +56,7 @@ pub fn router<C: Control + 'static>(app: Arc<App<C>>) -> Router {
     Router::new()
         .route("/rcp/v1/tokens", post(tokens::<C>))
         .route("/rcp/v1/register", post(register::<C>))
+        .route(RCP_PEERS, post(peer::<C>))
         .route("/rcp/v1/certs/sign", post(certs::<C>))
         .route("/rcp/v1/policy/{tenant}", get(bundle::<C>).put(change::<C>))
         .route("/rcp/v1/endpoints/{ep}/suspend", post(suspend::<C>))
@@ -71,6 +74,16 @@ async fn tokens<C: Control + 'static>(
         .make(&q.tenant, &q.group, q.count, q.ttl_s, (a.clock)());
     let tokens = made.map_err(|e| Failure(ErrorCode::UpstreamUnavailable, e.to_string()))?;
     Ok(Json(TokenReply { tokens }))
+}
+
+async fn peer<C: Control + 'static>(
+    State(a): State<Arc<App<C>>>,
+    Json(q): Json<PeerReq>,
+) -> Result<Json<PeerInfo>, Failure> {
+    a.peers
+        .lookup(&q.addr)
+        .map(Json)
+        .ok_or_else(|| Failure(ErrorCode::PeerDenied, "unknown address".into()))
 }
 
 async fn register<C: Control + 'static>(
@@ -192,7 +205,12 @@ mod tests {
         let ca = TestCa::new("test ca", LIFE).unwrap();
         let reg = Registrar::new(ca, control, 0);
         let author = PolicyAuthor::new([7; 32], sample_template());
-        router(Arc::new(App { reg, author, clock }))
+        router(Arc::new(App {
+            reg,
+            author,
+            clock,
+            peers: Peers::new("T1".into(), "cell-2".into(), 10),
+        }))
     }
 
     async fn post_json(app: &Router, uri: &str, body: Vec<u8>) -> (StatusCode, Value) {

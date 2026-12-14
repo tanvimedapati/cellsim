@@ -4,6 +4,7 @@ use common::pki::{read, CA_CERT, CELL_CERT, CELL_KEY, REGIONAL_NAME};
 use common::tls;
 use proto::admin::{PolicyChange, TokenReply, TokenReq};
 use proto::policy::{PeerRule, SignedBundle};
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -64,8 +65,14 @@ impl Admin {
         Ok(reply.tokens)
     }
 
-    pub async fn change_peers(&self, tenant: &str, peers: Vec<PeerRule>) -> Result<Sent, String> {
+    pub async fn change_peers(
+        &self,
+        tenant: &str,
+        groups: BTreeMap<String, Vec<String>>,
+        peers: Vec<PeerRule>,
+    ) -> Result<Sent, String> {
         let change = PolicyChange {
+            groups: Some(groups),
             peers: Some(peers),
             ..PolicyChange::default()
         };

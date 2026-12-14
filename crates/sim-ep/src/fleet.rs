@@ -1,6 +1,9 @@
-use crate::agent::{Agent, AgentError, Settings as AgentSettings, Stats};
+use crate::agent::{
+    now_s, Agent, AgentError, PeerPlan, RenewPlan, Settings as AgentSettings, Stats,
+};
 use crate::identity::new_identity;
 use crate::link::Link;
+use crate::peers;
 use crate::recorder::{self, Recorder, Row};
 use crate::store::{self, Saved};
 use common::client::HttpClient;
@@ -34,6 +37,7 @@ const SHIFT_B: u32 = 27;
 const SHIFT_C: u32 = 31;
 const FRACTION_BITS: u32 = 53;
 const SHOWN_DEAD: usize = 20;
+const SPREAD_KEY: u64 = 0x5eed_0002;
 
 #[derive(Clone)]
 pub struct Plan {
@@ -50,6 +54,17 @@ pub struct Plan {
     pub ramp_per_s: u32,
     pub start_delay_max: Duration,
     pub policy_pub: String,
+    pub peers: Option<PeerTiming>,
+    pub renew_fraction: Option<f64>,
+}
+
+#[derive(Clone)]
+pub struct PeerTiming {
+    pub at: Duration,
+    pub spread: Duration,
+    pub every: Duration,
+    pub remote_count: usize,
+    pub cross_share: f64,
 }
 
 #[derive(Default)]
@@ -98,6 +113,20 @@ pub struct Results {
     pub suspended: usize,
     pub refused_after: usize,
     pub last_suspended_ms: Option<u64>,
+    pub peer_lookups: u64,
+    pub peer_allowed_ok: u64,
+    pub peer_denied_ok: u64,
+    pub peer_wrong: u64,
+    pub peer_skipped: u64,
+    pub peer_cross: u64,
+    pub peer_cross_allowed_ok: u64,
+    pub peer_cross_denied_ok: u64,
+    pub cert_due: u64,
+    pub renewed: u64,
+    pub renewed_in_time: u64,
+    pub renew_failed: u64,
+    pub expired_in_run: u64,
+    pub survived_expiry: u64,
     pub rows: Vec<Row>,
 }
 
@@ -107,6 +136,20 @@ struct Outcome {
     stats: Stats,
     rec: Recorder,
     refused_after: bool,
+    cert_due: bool,
+    expired_in_run: bool,
+    survived_expiry: bool,
+    renewed_in_time: bool,
+}
+
+fn cert_window(cert_pem: &str) -> Option<(u64, u64)> {
+    let (_, pem) = x509_parser::pem::parse_x509_pem(cert_pem.as_bytes()).ok()?;
+    let (_, cert) = x509_parser::parse_x509_certificate(&pem.contents).ok()?;
+    let v = cert.validity();
+    Some((
+        u64::try_from(v.not_before.timestamp()).ok()?,
+        u64::try_from(v.not_after.timestamp()).ok()?,
+    ))
 }
 
 pub fn unit(n: u64) -> f64 {
@@ -172,6 +215,10 @@ async fn one(plan: Arc<Plan>, n: usize, start: Instant, end: Instant, live: Arc<
         stats: Stats::default(),
         rec: Recorder::default(),
         refused_after: false,
+        cert_due: false,
+        expired_in_run: false,
+        survived_expiry: false,
+        renewed_in_time: false,
     };
     tokio::time::sleep_until(start).await;
     live.started.fetch_add(1, Ordering::Relaxed);
@@ -191,6 +238,8 @@ pub fn settings_for(plan: &Plan, ep_id: &str) -> AgentSettings {
         step_wait: plan.step_wait,
         auth_every: plan.auth_every,
         policy_pub: plan.policy_pub.clone(),
+        peer: None,
+        renew: None,
     }
 }
 
@@ -216,14 +265,37 @@ async fn session(
     live: &Live,
     out: &mut Outcome,
 ) -> Result<(), String> {
-    let (saved, fresh) = identity(plan, n, &mut out.rec).await?;
+    let (mut saved, fresh) = identity(plan, n, &mut out.rec).await?;
     out.registered = fresh;
     let pair = (saved.cert_pem.as_bytes(), saved.key_pem.as_bytes());
     let cfg = tls::client_config(&plan.ca, Some(pair)).map_err(|e| format!("{e:?}"))?;
     let link = Link::open(plan.addr, cfg, EPM_NAME, plan.step_wait)
         .await
         .map_err(|e| e.to_string())?;
-    let mut agent = Agent::new(settings_for(plan, &saved.ep_id), link);
+    let mut settings = settings_for(plan, &saved.ep_id);
+    settings.peer = plan.peers.as_ref().map(|t| {
+        let far = peers::choose(n, plan.count, t.remote_count, t.cross_share);
+        PeerPlan {
+            first: t.at + t.spread.mul_f64(unit(n as u64 ^ SPREAD_KEY)),
+            every: t.every,
+            dir: plan.dir.clone(),
+            far,
+            expect_allow: peers::expect_allow(n, far.index()),
+        }
+    });
+    let left_s = end.saturating_duration_since(Instant::now()).as_secs();
+    let window = cert_window(&saved.cert_pem);
+    settings.renew = plan
+        .renew_fraction
+        .zip(window)
+        .map(|(f, (from, to))| RenewPlan {
+            at_s: from + ((to - from) as f64 * f) as u64,
+            not_after_s: to,
+        });
+    let expiry = window.map(|w| w.1);
+    out.cert_due = settings.renew.is_some_and(|r| r.at_s <= now_s() + left_s);
+    out.expired_in_run = expiry.is_some_and(|e| e <= now_s() + left_s);
+    let mut agent = Agent::new(settings, link);
     agent.on_ack = Some(live.acked.clone());
     agent.on_suspend = Some(live.suspended.clone());
     live.connected.fetch_add(1, Ordering::Relaxed);
@@ -233,6 +305,17 @@ async fn session(
         .fetch_add(agent.stats.policy_acks, Ordering::Relaxed);
     out.stats = agent.stats.clone();
     out.rec.merge(std::mem::take(&mut agent.rec));
+    out.survived_expiry = out.expired_in_run && ran.is_ok();
+    if let Some(r) = agent.renewed.clone() {
+        out.renewed_in_time = expiry.is_some_and(|e| r.not_after_s > e)
+            && agent
+                .stats
+                .renewed_at_s
+                .is_some_and(|t| expiry.is_some_and(|e| t < e));
+        saved.cert_pem = r.cert_pem;
+        saved.key_pem = r.key_pem;
+        store::save(&plan.dir, n, &saved).map_err(|e| e.to_string())?;
+    }
     if agent.suspended() {
         out.refused_after = refused_again(plan, &saved).await;
         return Ok(());
@@ -270,6 +353,14 @@ pub fn plan_from_config(
         ramp_per_s: cfg.fleet.ramp_per_s,
         start_delay_max: Duration::from_secs(cfg.fleet.start_delay_max_s),
         policy_pub: policy_pub(cfg),
+        peers: Some(PeerTiming {
+            at: Duration::from_secs(cfg.checks.peer_at_s),
+            spread: Duration::from_secs(cfg.checks.peer_spread_s),
+            every: Duration::from_secs(cfg.checks.peer_every_s),
+            remote_count: cfg.remote.endpoints as usize,
+            cross_share: cfg.checks.peer_cross_share,
+        }),
+        renew_fraction: Some(cfg.cert.renew_fraction),
     })
 }
 
@@ -301,6 +392,20 @@ pub async fn run(plan: Arc<Plan>, live: Arc<Live>) -> Results {
         suspended: 0,
         refused_after: 0,
         last_suspended_ms: None,
+        peer_lookups: 0,
+        peer_allowed_ok: 0,
+        peer_denied_ok: 0,
+        peer_wrong: 0,
+        peer_skipped: 0,
+        peer_cross: 0,
+        peer_cross_allowed_ok: 0,
+        peer_cross_denied_ok: 0,
+        cert_due: 0,
+        renewed: 0,
+        renewed_in_time: 0,
+        renew_failed: 0,
+        expired_in_run: 0,
+        survived_expiry: 0,
         rows: Vec::new(),
     };
     for t in tasks {
@@ -331,6 +436,20 @@ pub async fn run(plan: Arc<Plan>, live: Arc<Live>) -> Results {
             res.suspended += 1;
             res.last_suspended_ms = res.last_suspended_ms.max(o.stats.suspended_at_ms);
         }
+        res.peer_lookups += o.stats.peer_lookups;
+        res.peer_allowed_ok += o.stats.peer_allowed_ok;
+        res.peer_denied_ok += o.stats.peer_denied_ok;
+        res.peer_wrong += o.stats.peer_wrong;
+        res.peer_skipped += o.stats.peer_skipped;
+        res.peer_cross += o.stats.peer_cross;
+        res.peer_cross_allowed_ok += o.stats.peer_cross_allowed_ok;
+        res.peer_cross_denied_ok += o.stats.peer_cross_denied_ok;
+        res.renewed += o.stats.renewed;
+        res.renew_failed += o.stats.renew_failed;
+        res.cert_due += u64::from(o.cert_due);
+        res.renewed_in_time += u64::from(o.renewed_in_time);
+        res.expired_in_run += u64::from(o.expired_in_run);
+        res.survived_expiry += u64::from(o.survived_expiry);
         if o.refused_after {
             res.refused_after += 1;
         }

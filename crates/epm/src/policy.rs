@@ -103,6 +103,7 @@ mod tests {
     const FALLBACK: u64 = 30;
     const START: u64 = 1_000;
     static NOW: AtomicU64 = AtomicU64::new(START);
+    static LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
     fn clock() -> u64 {
         NOW.load(Ordering::Relaxed)
@@ -170,6 +171,7 @@ mod tests {
 
     #[tokio::test]
     async fn follows() {
+        let _g = LOCK.lock().await;
         let addr = fake(Decision::deny(ErrorCode::PeerDenied, 9)).await;
         let d = policy(addr)
             .decide(&bundle(), &req(), &ctx(EndpointStatus::Active))
@@ -180,6 +182,7 @@ mod tests {
 
     #[tokio::test]
     async fn falls_back() {
+        let _g = LOCK.lock().await;
         let p = policy(dead().await);
         let ok = p
             .decide(&bundle(), &req(), &ctx(EndpointStatus::Active))
@@ -193,6 +196,7 @@ mod tests {
 
     #[tokio::test]
     async fn gives_up() {
+        let _g = LOCK.lock().await;
         let p = policy(dead().await);
         NOW.store(START + FALLBACK + 1, Ordering::Relaxed);
         let d = p
@@ -204,6 +208,7 @@ mod tests {
 
     #[tokio::test]
     async fn recovers() {
+        let _g = LOCK.lock().await;
         let addr = fake(Decision::allow(2)).await;
         let p = policy(addr);
         NOW.store(START + FALLBACK + 100, Ordering::Relaxed);

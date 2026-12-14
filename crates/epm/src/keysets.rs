@@ -41,6 +41,13 @@ where
     V: KeyVerifier + Send + Sync,
     L: KeyLedger + Send + Sync,
 {
+    pub async fn far_peer(
+        &self,
+        req: &proto::regional::PeerReq,
+    ) -> Result<proto::regional::PeerInfo, ErrorReply> {
+        self.regional.peer(req).await
+    }
+
     pub async fn renew(
         &self,
         req: &proto::regional::CertReq,

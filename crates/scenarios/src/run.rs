@@ -7,8 +7,10 @@ use proto::policy::PeerRule;
 use serde::Serialize;
 use sim_ep::burst::{burst, refusals, sample_works};
 use sim_ep::fleet::{self, Live};
+use sim_ep::peers;
 use sim_ep::replay;
 use sim_ep::store;
+use std::collections::BTreeMap;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::atomic::Ordering;
@@ -78,13 +80,36 @@ pub async fn steady(cfg: &Settings, out: &Path) -> Result<Vec<CheckResult>, Stri
     let fleet_task = tokio::spawn(fleet::run(plan.clone(), live.clone()));
     let printer = tokio::spawn(report(live.clone(), run_for));
     tokio::time::sleep_until(start + Duration::from_secs(ck.policy_at_s)).await;
-    let peers = vec![PeerRule {
+    let mut groups: BTreeMap<String, Vec<String>> = BTreeMap::new();
+    for n in 0..fleet_n {
+        let Some(saved) = store::load(&plan.dir, n) else {
+            continue;
+        };
+        let name = if peers::in_main(n) {
+            &ck.group
+        } else {
+            &ck.peer_other_group
+        };
+        groups.entry(name.clone()).or_default().push(saved.ep_id);
+    }
+    for k in 0..cfg.remote.endpoints {
+        let name = if peers::in_main(k as usize) {
+            &ck.group
+        } else {
+            &ck.peer_other_group
+        };
+        groups
+            .entry(name.clone())
+            .or_default()
+            .push(common::addr::remote_id(k));
+    }
+    let peer_rules = vec![PeerRule {
         from: ck.group.clone(),
         to: ck.group.clone(),
         allow: true,
         idle_s: None,
     }];
-    let sent = admin.change_peers(&ck.tenant, peers).await?;
+    let sent = admin.change_peers(&ck.tenant, groups, peer_rules).await?;
     println!("policy version {} sent", sent.ver);
     tokio::time::sleep_until(start + Duration::from_secs(ck.replay_at_s)).await;
     let replays =
@@ -106,6 +131,8 @@ pub async fn steady(cfg: &Settings, out: &Path) -> Result<Vec<CheckResult>, Stri
         checks::keyset_cycle(&res, t, ck.keysets_needed),
         checks::policy_push(&res, sent.at_ms, sent.ver, fleet_n, cfg.policy.ack_target_s),
         checks::suspend(&res, suspended_at, ck.suspend_count, t.suspend_s),
+        checks::peers(&res, t),
+        checks::certs(&res),
     ];
     write(out, "fleet.json", &res)?;
     write(out, "replay.json", &replays)?;

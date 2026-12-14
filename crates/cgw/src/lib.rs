@@ -12,7 +12,8 @@ use common::client::HttpClient;
 use common::metrics::{result_of, Dir, Meter, OK, REFUSED};
 use proto::error::{ErrorCode, ErrorReply};
 use proto::regional::{
-    EKI_KEYSETS, GW_CERTS, GW_KEYSETS, GW_REGISTER, RCP_CERTS_SIGN, RCP_REGISTER,
+    EKI_KEYSETS, GW_CERTS, GW_KEYSETS, GW_PEERS, GW_REGISTER, RCP_CERTS_SIGN, RCP_PEERS,
+    RCP_REGISTER,
 };
 use std::sync::Arc;
 use std::time::Instant;
@@ -74,6 +75,10 @@ async fn certs(State(g): State<Arc<Gateway>>, body: Bytes) -> Response {
     g.forward("gw.certs", &g.rcp, RCP_CERTS_SIGN, body).await
 }
 
+async fn peers(State(g): State<Arc<Gateway>>, body: Bytes) -> Response {
+    g.forward("gw.peers", &g.rcp, RCP_PEERS, body).await
+}
+
 async fn keysets(State(g): State<Arc<Gateway>>, body: Bytes) -> Response {
     g.forward("gw.keysets", &g.eki, EKI_KEYSETS, body).await
 }
@@ -83,6 +88,7 @@ pub fn router(gateway: Arc<Gateway>) -> Router {
         .route(GW_REGISTER, post(register))
         .route(GW_CERTS, post(certs))
         .route(GW_KEYSETS, post(keysets))
+        .route(GW_PEERS, post(peers))
         .with_state(gateway)
 }
 

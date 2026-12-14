@@ -12,6 +12,8 @@ pub const AUTH: &str = "auth";
 pub const POLICY_GET: &str = "policy.get";
 pub const POLICY_ACK: &str = "policy.ack";
 pub const SUSPEND_ACK: &str = "suspend.ack";
+pub const PEER: &str = "peer.lookup";
+pub const CERT: &str = "cert.renew";
 
 pub const P50: f64 = 50.0;
 pub const P95: f64 = 95.0;

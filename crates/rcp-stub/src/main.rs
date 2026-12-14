@@ -11,6 +11,7 @@ use common::{sign, tls};
 use rcp_stub::api::{router, App};
 use rcp_stub::ca::TestCa;
 use rcp_stub::control::ControlSender;
+use rcp_stub::peers::Peers;
 use rcp_stub::policy::{PolicyAuthor, FIRST_VER};
 use rcp_stub::registrar::Registrar;
 use std::net::{Ipv4Addr, SocketAddr};
@@ -55,7 +56,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = HttpClient::tls(cell, to_cell, EPM_NAME, CONTROL_WAIT)?;
     let control = ControlSender::start(client, CONTROL_RETRY, clock() * MS_PER_S);
     let reg = Registrar::new(ca, control, POLICY_VER);
-    let app = router(Arc::new(App { reg, author, clock }));
+    let app = router(Arc::new(App {
+        reg,
+        author,
+        clock,
+        peers: Peers::new(
+            cfg.remote.tenant.clone(),
+            cfg.remote.cell_id.clone(),
+            cfg.remote.endpoints,
+        ),
+    }));
     let addr = SocketAddr::from((BIND_IP, cfg.ports.rcp_stub));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     println!("rcp-stub listening on {addr} (mutual TLS)");

@@ -20,4 +20,5 @@ serde_json.workspace = true
 base64.workspace = true
 time.workspace = true
 rcgen.workspace = true
+x509-parser.workspace = true
 eki-stub.workspace = true
