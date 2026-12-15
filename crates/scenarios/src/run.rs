@@ -11,14 +11,13 @@ use sim_ep::peers;
 use sim_ep::replay;
 use sim_ep::store;
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::Instant;
 
-const EPM_IP: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const REPORT_EVERY: Duration = Duration::from_secs(60);
 const GAUGE_EVERY: Duration = Duration::from_secs(5);
 const METER_MODULE: &str = "sim-ep";
@@ -31,7 +30,7 @@ fn write<T: Serialize>(out: &Path, name: &str, value: &T) -> Result<(), String> 
 }
 
 fn epm(cfg: &Settings) -> SocketAddr {
-    SocketAddr::from((EPM_IP, cfg.ports.epm_https))
+    SocketAddr::from((cfg.run.epm_host, cfg.ports.epm_https))
 }
 
 async fn report(live: Arc<Live>, total: Duration) {

@@ -1,6 +1,8 @@
 [run]
 cell_id = "cell-1"
 data_dir = "/home/ubuntu/cell-sim-run/lab-1k"
+epm_host = "127.0.0.1"
+epm_instances = 1
 
 [ports]
 epm_https = 18701

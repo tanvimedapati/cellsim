@@ -107,7 +107,11 @@ impl<N: NonceStore, V: KeyVerifier, L: KeyLedger> Authenticator<N, V, L> {
                     .await
             }
         };
-        match self.verifier.verify(set_id, idx, &nonce, ep_id, mac_hex) {
+        let mut checked = self.verifier.verify(set_id, idx, &nonce, ep_id, mac_hex);
+        if matches!(checked, Err(VerifyError::NoKey)) && self.verifier.fetch(set_id).await {
+            checked = self.verifier.verify(set_id, idx, &nonce, ep_id, mac_hex);
+        }
+        match checked {
             Ok(()) => {}
             Err(VerifyError::NoKey) => {
                 return self

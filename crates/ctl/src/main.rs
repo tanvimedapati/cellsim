@@ -2,6 +2,7 @@ use common::client::HttpClient;
 use common::config::Settings;
 use common::pki::{read, CA_CERT, CELL_CERT, CELL_KEY, REGIONAL_NAME};
 use common::tls;
+use ctl::cell::{lines_of, Cell};
 use ctl::certs;
 use proto::admin::{PolicyChange, TokenReply, TokenReq};
 use proto::policy::{AuthRules, SignedBundle};
@@ -14,7 +15,7 @@ const TOKENS_PATH: &str = "/rcp/v1/tokens";
 const POLICY_PATH: &str = "/rcp/v1/policy";
 const ENDPOINTS_PATH: &str = "/rcp/v1/endpoints";
 const USAGE: &str =
-    "usage:\n  ctl certs <config>\n  ctl token <config> <tenant> <group> <count> <ttl_s>\n  ctl policy <config> <tenant> <auth_interval_s>\n  ctl suspend|resume <config> <ep_id>...\n  ctl run <config> steady|register|all <out_dir>";
+    "usage:\n  ctl certs <config>\n  ctl token <config> <tenant> <group> <count> <ttl_s>\n  ctl policy <config> <tenant> <auth_interval_s>\n  ctl suspend|resume <config> <ep_id>...\n  ctl run <config> steady|register|all <out_dir>\n  ctl cell <config> <out_dir> serve|steady|register|all";
 
 type Fail = Box<dyn std::error::Error>;
 
@@ -90,11 +91,11 @@ async fn policy(cfg: &Settings, rest: &[String]) -> Result<(), Fail> {
     Ok(())
 }
 
-async fn run(cfg: &Settings, rest: &[String]) -> Result<(), Fail> {
-    let [what, out] = rest else {
-        return Err(USAGE.into());
-    };
-    let out = Path::new(out);
+async fn checks(
+    cfg: &Settings,
+    what: &str,
+    out: &Path,
+) -> Result<Vec<scenarios::checks::CheckResult>, Fail> {
     common::metrics::install(SocketAddr::from(([0, 0, 0, 0], cfg.ports.metrics_sim)))?;
     let mut results = Vec::new();
     if what == "steady" || what == "all" {
@@ -106,7 +107,11 @@ async fn run(cfg: &Settings, rest: &[String]) -> Result<(), Fail> {
     if results.is_empty() {
         return Err(USAGE.into());
     }
-    for r in &results {
+    Ok(results)
+}
+
+fn verdict(results: &[scenarios::checks::CheckResult]) -> Result<(), Fail> {
+    for r in results {
         println!("{}", r.line());
     }
     if results.iter().all(|r| r.pass) {
@@ -116,6 +121,56 @@ async fn run(cfg: &Settings, rest: &[String]) -> Result<(), Fail> {
         let failed = results.iter().filter(|r| !r.pass).count();
         Err(format!("{failed} of {} checks failed", results.len()).into())
     }
+}
+
+async fn run(cfg: &Settings, rest: &[String]) -> Result<(), Fail> {
+    let [what, out] = rest else {
+        return Err(USAGE.into());
+    };
+    verdict(&checks(cfg, what, Path::new(out)).await?)
+}
+
+async fn stop_signal() {
+    let mut term = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        .expect("signal handler");
+    tokio::select! {
+        _ = tokio::signal::ctrl_c() => {}
+        _ = term.recv() => {}
+    }
+}
+
+async fn cell(cfg: Settings, config: &Path, rest: &[String]) -> Result<(), Fail> {
+    let [out, what] = rest else {
+        return Err(USAGE.into());
+    };
+    let out = Path::new(out);
+    let mut cell = Cell::new(cfg.clone(), config, out)?;
+    cell.stop_old();
+    cell.rotate()?;
+    cell.clear().await?;
+    cell.start()?;
+    println!("cell is up, results go to {}", out.display());
+    let results = if what == "serve" {
+        cell.watch(stop_signal()).await;
+        Ok(Vec::new())
+    } else {
+        tokio::select! {
+            r = checks(&cfg, what, out) => r,
+            () = cell.watch(std::future::pending()) => unreachable!(),
+        }
+    };
+    cell.metrics().await;
+    cell.stop();
+    let (lines, status) = match &results {
+        Ok(r) => (lines_of(r), i32::from(!r.iter().all(|c| c.pass))),
+        Err(e) => (vec![e.to_string()], 1),
+    };
+    cell.finish(&lines, status)?;
+    let results = results?;
+    if what != "serve" {
+        verdict(&results)?;
+    }
+    Ok(())
 }
 
 async fn status(cfg: &Settings, action: &str, eps: &[String]) -> Result<(), Fail> {
@@ -159,6 +214,7 @@ async fn main() -> Result<(), Fail> {
         "token" => tokens(&cfg, &args[2..]).await,
         "policy" => policy(&cfg, &args[2..]).await,
         "run" => run(&cfg, &args[2..]).await,
+        "cell" => cell(cfg, Path::new(config), &args[2..]).await,
         "suspend" | "resume" => status(&cfg, cmd, &args[2..]).await,
         _ => Err(USAGE.into()),
     }

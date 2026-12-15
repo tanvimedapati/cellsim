@@ -1,10 +1,13 @@
 use serde::Deserialize;
+use std::net::IpAddr;
 use std::path::Path;
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct Run {
     pub cell_id: String,
     pub data_dir: String,
+    pub epm_host: IpAddr,
+    pub epm_instances: u8,
 }
 
 #[derive(Debug, Clone, Deserialize)]

@@ -19,7 +19,7 @@ use epm::push::Registry;
 use epm::register::RegisterHandler;
 use epm::subscriber::Subscriber;
 use epm::tls_server::{app_with, serve, HANDSHAKE_TIMEOUT};
-use epm::verify::SoftVerifier;
+use epm::verify::{Share, SoftVerifier};
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
@@ -31,7 +31,6 @@ const GATEWAY_IP: Ipv4Addr = Ipv4Addr::LOCALHOST;
 const GATEWAY_WAIT: Duration = Duration::from_secs(10);
 const LAB_TENANT: &str = "T1";
 const LAB_POLICY_VER: u64 = 1;
-const METRICS_IP: Ipv4Addr = Ipv4Addr::LOCALHOST;
 
 fn now_s() -> u64 {
     SystemTime::now()
@@ -69,7 +68,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let failures = RedisFailures::connect(DB_HOST, cfg.db.redis_port)
         .await
         .map_err(|e| format!("{e:?}"))?;
-    let verifier = Arc::new(SoftVerifier::new());
+    let seed = seed::load_or_create(Path::new(&cfg.run.data_dir))?;
+    let cell_kek = SeedSource::new(&seed).kek(CELL_ROLE, &cfg.run.cell_id);
+    let share = Share::connect(DB_HOST, cfg.db.redis_port, cell_kek)
+        .await
+        .map_err(|e| format!("{e:?}"))?;
+    let verifier = Arc::new(SoftVerifier::shared(share));
     let auth = Authenticator::new(
         nonces,
         verifier.clone(),
@@ -81,8 +85,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         SocketAddr::from((GATEWAY_IP, cfg.ports.cgw_local)),
         GATEWAY_WAIT,
     );
-    let seed = seed::load_or_create(Path::new(&cfg.run.data_dir))?;
-    let cell_kek = SeedSource::new(&seed).kek(CELL_ROLE, &cfg.run.cell_id);
     let keysets = KeysetService::new(
         GatewayClient::new(gateway.clone()),
         verifier,
@@ -124,7 +126,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tokio::spawn(subscriber.run());
     let regional = Enrolling::new(GatewayClient::new(gateway), endpoints);
     let reg = Arc::new(RegisterHandler::new(regional, cfg.run.cell_id.clone()));
-    metrics::install(SocketAddr::from((METRICS_IP, cfg.ports.metrics_epm)))?;
+    metrics::install(SocketAddr::from((bind, cfg.ports.metrics_epm)))?;
     let addr = SocketAddr::from((bind, cfg.ports.epm_https));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     println!("epm listening on {addr}");

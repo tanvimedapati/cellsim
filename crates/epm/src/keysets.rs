@@ -135,6 +135,13 @@ where
             .map_err(|e| down(&e.0))?;
         self.verifier
             .install(&reply.set_id, keys.iter().map(|k| k.to_vec()).collect());
+        if !self
+            .verifier
+            .publish(&reply.set_id, &wrapped, reply.ttl_s)
+            .await
+        {
+            return Err(down("key share failed"));
+        }
         self.ledger
             .audit(ep_id, "keyset.issued", &reply.set_id)
             .await
