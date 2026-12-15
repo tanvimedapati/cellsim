@@ -301,8 +301,6 @@ async fn session(
     live.connected.fetch_add(1, Ordering::Relaxed);
     let ran = agent.run_until(end).await;
     live.connected.fetch_sub(1, Ordering::Relaxed);
-    live.acked
-        .fetch_add(agent.stats.policy_acks, Ordering::Relaxed);
     out.stats = agent.stats.clone();
     out.rec.merge(std::mem::take(&mut agent.rec));
     out.survived_expiry = out.expired_in_run && ran.is_ok();
