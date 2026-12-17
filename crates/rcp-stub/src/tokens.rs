@@ -64,6 +64,15 @@ impl TokenStore {
         verdict(self.lock().get(token), now_s)
     }
 
+    pub fn peek(&self, token: &str, now_s: u64) -> Result<Enrol, ErrorCode> {
+        let map = self.lock();
+        let entry = map.get(token);
+        verdict(entry, now_s)?;
+        entry
+            .map(|e| e.enrol.clone())
+            .ok_or(ErrorCode::TokenInvalid)
+    }
+
     pub fn take(&self, token: &str, now_s: u64) -> Result<Enrol, ErrorCode> {
         let mut map = self.lock();
         verdict(map.get(token), now_s)?;

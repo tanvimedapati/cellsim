@@ -2,7 +2,7 @@
 //author : tanvi medapati
 use common::client::{CallFailure, HttpClient};
 use proto::error::ErrorCode;
-use proto::regional::{ControlAck, ControlKind, ControlMsg};
+use proto::regional::{CellInfo, ControlAck, ControlKind, ControlMsg};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
@@ -14,6 +14,10 @@ pub use proto::regional::CELL_CONTROL as CONTROL_PATH;
 pub enum ControlError {
     #[error("cell unreachable")]
     Down,
+    #[error("no cell for the tenant")]
+    NoCell,
+    #[error("bad control address")]
+    Address,
 }
 
 pub trait Control: Send + Sync {
@@ -21,9 +25,22 @@ pub trait Control: Send + Sync {
         &self,
         kind: ControlKind,
         tenant: &str,
+        cell: Option<&str>,
         ep_id: Option<&str>,
         ver: Option<u64>,
     ) -> Result<(), ControlError>;
+
+    fn serves(&self, _tenant: &str, _cell: &str) -> bool {
+        true
+    }
+
+    fn join(&self, _info: &CellInfo) -> Result<(), ControlError> {
+        Ok(())
+    }
+
+    fn cells(&self) -> Vec<CellInfo> {
+        Vec::new()
+    }
 }
 
 pub struct NullControl;
@@ -33,6 +50,7 @@ impl Control for NullControl {
         &self,
         _kind: ControlKind,
         _tenant: &str,
+        _cell: Option<&str>,
         _ep_id: Option<&str>,
         _ver: Option<u64>,
     ) -> Result<(), ControlError> {
@@ -80,6 +98,7 @@ impl Control for Arc<ControlSender> {
         &self,
         kind: ControlKind,
         tenant: &str,
+        _cell: Option<&str>,
         ep_id: Option<&str>,
         ver: Option<u64>,
     ) -> Result<(), ControlError> {
@@ -157,11 +176,11 @@ mod tests {
     async fn ordered() {
         let (addr, c) = cell(0).await;
         let s = sender(addr);
-        s.send(ControlKind::PolicyChanged, "T1", None, Some(2))
+        s.send(ControlKind::PolicyChanged, "T1", None, None, Some(2))
             .unwrap();
-        s.send(ControlKind::Suspend, "T1", Some("ep-1"), None)
+        s.send(ControlKind::Suspend, "T1", None, Some("ep-1"), None)
             .unwrap();
-        s.send(ControlKind::Resume, "T1", Some("ep-1"), None)
+        s.send(ControlKind::Resume, "T1", None, Some("ep-1"), None)
             .unwrap();
         arrived(&c, 3).await;
         let got = c.got.lock().unwrap();
@@ -176,7 +195,7 @@ mod tests {
     async fn retried() {
         let (addr, c) = cell(3).await;
         let s = sender(addr);
-        s.send(ControlKind::Suspend, "T1", Some("ep-1"), None)
+        s.send(ControlKind::Suspend, "T1", None, Some("ep-1"), None)
             .unwrap();
         arrived(&c, 1).await;
         assert_eq!(c.got.lock().unwrap().len(), 1);
@@ -189,7 +208,7 @@ mod tests {
         let addr = probe.local_addr().unwrap();
         drop(probe);
         let s = sender(addr);
-        s.send(ControlKind::Suspend, "T1", Some("ep-1"), None)
+        s.send(ControlKind::Suspend, "T1", None, Some("ep-1"), None)
             .unwrap();
         tokio::time::sleep(RETRY * 3).await;
         let c = Arc::new(Cell::default());

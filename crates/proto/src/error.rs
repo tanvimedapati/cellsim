@@ -21,9 +21,10 @@ pub enum ErrorCode {
     TokenUsed,
     TokenExpired,
     CertRequired,
+    UnknownCell,
 }
 
-pub const ALL: [ErrorCode; 18] = [
+pub const ALL: [ErrorCode; 19] = [
     ErrorCode::UnknownEndpoint,
     ErrorCode::Suspended,
     ErrorCode::LockedOut,
@@ -42,6 +43,7 @@ pub const ALL: [ErrorCode; 18] = [
     ErrorCode::TokenUsed,
     ErrorCode::TokenExpired,
     ErrorCode::CertRequired,
+    ErrorCode::UnknownCell,
 ];
 
 impl ErrorCode {

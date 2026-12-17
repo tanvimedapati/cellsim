@@ -6,7 +6,7 @@ use crate::tokens::TokenStore;
 use proto::admin::EndpointStatus;
 use proto::ep::RegisterReply;
 use proto::error::ErrorCode;
-use proto::regional::{CertReply, CertReq, ControlKind, RegisterReq};
+use proto::regional::{CellInfo, CertReply, CertReq, ControlKind, RegisterReq};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -25,6 +25,8 @@ pub enum RegError {
     Unknown,
     #[error("suspended")]
     Suspended,
+    #[error("cell is not registered for this tenant")]
+    UnknownCell,
 }
 
 impl RegError {
@@ -33,6 +35,7 @@ impl RegError {
             RegError::Token(c) => *c,
             RegError::Unknown => ErrorCode::UnknownEndpoint,
             RegError::Suspended => ErrorCode::Suspended,
+            RegError::UnknownCell => ErrorCode::UnknownCell,
             RegError::Ca(CaError::Cert(_)) => ErrorCode::CsrMismatch,
             RegError::Ca(_) | RegError::Cell(_) => ErrorCode::UpstreamUnavailable,
         }
@@ -69,6 +72,14 @@ impl<C: Control> Registrar<C> {
         }
     }
 
+    pub fn join(&self, info: &CellInfo) -> Result<(), ControlError> {
+        self.control.join(info)
+    }
+
+    pub fn cells(&self) -> Vec<CellInfo> {
+        self.control.cells()
+    }
+
     pub fn tokens(&self) -> &TokenStore {
         &self.tokens
     }
@@ -101,20 +112,22 @@ impl<C: Control> Registrar<C> {
             EndpointStatus::Suspended => ControlKind::Suspend,
             EndpointStatus::Active => ControlKind::Resume,
         };
-        self.control.send(kind, &ep.tenant, Some(ep_id), None)?;
+        self.control
+            .send(kind, &ep.tenant, Some(&ep.cell), Some(ep_id), None)?;
         Ok(ep)
     }
 
     pub fn keys(&self, ep_id: &str, kind: ControlKind) -> Result<Endpoint, RegError> {
         let ep = self.lock().get(ep_id).cloned().ok_or(RegError::Unknown)?;
-        self.control.send(kind, &ep.tenant, Some(ep_id), None)?;
+        self.control
+            .send(kind, &ep.tenant, Some(&ep.cell), Some(ep_id), None)?;
         Ok(ep)
     }
 
     pub fn policy_changed(&self, tenant: &str, ver: u64) -> Result<(), RegError> {
         Ok(self
             .control
-            .send(ControlKind::PolicyChanged, tenant, None, Some(ver))?)
+            .send(ControlKind::PolicyChanged, tenant, None, None, Some(ver))?)
     }
 
     pub fn renew(&self, req: &CertReq, now_s: u64) -> Result<CertReply, RegError> {
@@ -133,9 +146,13 @@ impl<C: Control> Registrar<C> {
     }
 
     pub fn register(&self, req: &RegisterReq, now_s: u64) -> Result<RegisterReply, RegError> {
-        self.tokens
-            .check(&req.token, now_s)
+        let who = self
+            .tokens
+            .peek(&req.token, now_s)
             .map_err(RegError::Token)?;
+        if !self.control.serves(&who.tenant, &req.cell) {
+            return Err(RegError::UnknownCell);
+        }
         let ep_id = self.next_id();
         let issued = self.ca.issue(&req.csr, &ep_id, now_s)?;
         let enrol = self
@@ -155,6 +172,7 @@ impl<C: Control> Registrar<C> {
         let sent = self.control.send(
             ControlKind::EndpointAdded,
             &enrol.tenant,
+            Some(&req.cell),
             Some(&ep_id),
             None,
         );
@@ -201,6 +219,7 @@ mod tests {
             &self,
             kind: ControlKind,
             tenant: &str,
+            _cell: Option<&str>,
             ep_id: Option<&str>,
             _ver: Option<u64>,
         ) -> Result<(), ControlError> {

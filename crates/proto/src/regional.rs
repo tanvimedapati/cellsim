@@ -11,6 +11,7 @@ pub const POLICY_CHANNEL_PREFIX: &str = "policy:";
 pub const CONTROL_CHANNEL: &str = "ctl";
 pub const GW_CERTS: &str = "/gw/v1/certs";
 pub const RCP_CERTS_SIGN: &str = "/rcp/v1/certs/sign";
+pub const RCP_CELLS: &str = "/rcp/v1/cells";
 
 use crate::ep::Device;
 use serde::{Deserialize, Serialize};
@@ -87,6 +88,25 @@ pub enum ControlKind {
     Resume,
     RevokeKeyset,
     IssueKeyset,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CellInfo {
+    pub cell: String,
+    #[serde(default)]
+    pub tenants: Vec<String>,
+    pub control: String,
+}
+
+impl CellInfo {
+    pub fn serves(&self, tenant: &str) -> bool {
+        self.tenants.is_empty() || self.tenants.iter().any(|t| t == tenant)
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CellList {
+    pub cells: Vec<CellInfo>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

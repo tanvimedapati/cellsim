@@ -11,7 +11,10 @@ use proto::admin::{EndpointStatus, EndpointView, PolicyChange, TokenReply, Token
 use proto::ep::RegisterReply;
 use proto::error::{ErrorCode, ErrorReply};
 use proto::policy::SignedBundle;
-use proto::regional::{CertReply, CertReq, ControlKind, PeerInfo, PeerReq, RegisterReq, RCP_PEERS};
+use proto::regional::{
+    CellInfo, CellList, CertReply, CertReq, ControlKind, PeerInfo, PeerReq, RegisterReq, RCP_CELLS,
+    RCP_PEERS,
+};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -29,7 +32,7 @@ pub fn status_of(code: ErrorCode) -> StatusCode {
         ErrorCode::TokenInvalid => StatusCode::UNAUTHORIZED,
         ErrorCode::TokenUsed => StatusCode::CONFLICT,
         ErrorCode::TokenExpired => StatusCode::GONE,
-        ErrorCode::UnknownEndpoint => StatusCode::NOT_FOUND,
+        ErrorCode::UnknownEndpoint | ErrorCode::UnknownCell => StatusCode::NOT_FOUND,
         ErrorCode::UpstreamUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::BAD_REQUEST,
     }
@@ -57,6 +60,7 @@ pub fn router<C: Control + 'static>(app: Arc<App<C>>) -> Router {
         .route("/rcp/v1/tokens", post(tokens::<C>))
         .route("/rcp/v1/register", post(register::<C>))
         .route(RCP_PEERS, post(peer::<C>))
+        .route(RCP_CELLS, post(join::<C>).get(cells::<C>))
         .route("/rcp/v1/certs/sign", post(certs::<C>))
         .route("/rcp/v1/policy/{tenant}", get(bundle::<C>).put(change::<C>))
         .route("/rcp/v1/endpoints/{ep}/suspend", post(suspend::<C>))
@@ -76,6 +80,22 @@ async fn tokens<C: Control + 'static>(
         .make(&q.tenant, &q.group, q.count, q.ttl_s, (a.clock)());
     let tokens = made.map_err(|e| Failure(ErrorCode::UpstreamUnavailable, e.to_string()))?;
     Ok(Json(TokenReply { tokens }))
+}
+
+async fn join<C: Control + 'static>(
+    State(a): State<Arc<App<C>>>,
+    Json(q): Json<CellInfo>,
+) -> Result<Json<CellInfo>, Failure> {
+    a.reg
+        .join(&q)
+        .map_err(|e| Failure(ErrorCode::UnknownCell, e.to_string()))?;
+    Ok(Json(q))
+}
+
+async fn cells<C: Control + 'static>(State(a): State<Arc<App<C>>>) -> Json<CellList> {
+    Json(CellList {
+        cells: a.reg.cells(),
+    })
 }
 
 async fn peer<C: Control + 'static>(
@@ -206,6 +226,7 @@ mod tests {
             &self,
             kind: ControlKind,
             tenant: &str,
+            _cell: Option<&str>,
             ep_id: Option<&str>,
             ver: Option<u64>,
         ) -> Result<(), crate::control::ControlError> {
@@ -275,6 +296,57 @@ mod tests {
             },
         };
         serde_json::to_vec(&q).unwrap()
+    }
+
+    fn regional() -> Router {
+        let connect: crate::cells::Connect = Box::new(|_| Ok(Box::new(NullControl)));
+        app_with(crate::cells::CellRouter::new(connect))
+    }
+
+    fn cell_body(cell: &str, tenant: &str) -> Vec<u8> {
+        let q = CellInfo {
+            cell: cell.into(),
+            tenants: vec![tenant.into()],
+            control: "127.0.0.1:1".into(),
+        };
+        serde_json::to_vec(&q).unwrap()
+    }
+
+    #[tokio::test]
+    async fn joined() {
+        let a = regional();
+        let (s, _) = post_json(&a, RCP_CELLS, cell_body(CELL, "T1")).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, v) = send(&a, "GET", RCP_CELLS, "").await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["cells"][0]["cell"], CELL);
+        assert_eq!(v["cells"][0]["tenants"][0], "T1");
+    }
+
+    #[tokio::test]
+    async fn no_cell() {
+        let a = regional();
+        let t = tokens(&a, 1).await;
+        let (s, v) = post_json(&a, "/rcp/v1/register", body(&t[0], &csr())).await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (StatusCode::NOT_FOUND, Some("unknown_cell"))
+        );
+        post_json(&a, RCP_CELLS, cell_body(CELL, "T1")).await;
+        let (s, _) = post_json(&a, "/rcp/v1/register", body(&t[0], &csr())).await;
+        assert_eq!(s, StatusCode::OK);
+    }
+
+    #[tokio::test]
+    async fn other_tenants_cell() {
+        let a = regional();
+        post_json(&a, RCP_CELLS, cell_body(CELL, "T2")).await;
+        let t = tokens(&a, 1).await;
+        let (s, v) = post_json(&a, "/rcp/v1/register", body(&t[0], &csr())).await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (StatusCode::NOT_FOUND, Some("unknown_cell"))
+        );
     }
 
     #[tokio::test]
