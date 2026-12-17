@@ -133,8 +133,11 @@ where
             .store_set(ep_id, &reply.set_id, bundle.keys.set_size, issued, expires)
             .await
             .map_err(|e| down(&e.0))?;
-        self.verifier
-            .install(&reply.set_id, keys.iter().map(|k| k.to_vec()).collect());
+        self.verifier.install(
+            &reply.set_id,
+            keys.iter().map(|k| k.to_vec()).collect(),
+            reply.ttl_s,
+        );
         if !self
             .verifier
             .publish(&reply.set_id, &wrapped, reply.ttl_s)

@@ -6,6 +6,8 @@ use sha2::Sha256;
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+const PURGE_EVERY: Duration = Duration::from_secs(60);
 const SHARE_PREFIX: &str = "keyset:";
 type HmacSha256 = Hmac<Sha256>;
 pub struct Share {
@@ -34,7 +36,7 @@ pub enum VerifyError {
 }
 
 pub trait KeyVerifier {
-    fn install(&self, set_id: &str, keys: Vec<Vec<u8>>);
+    fn install(&self, set_id: &str, keys: Vec<Vec<u8>>, ttl_s: u64);
     fn verify(
         &self,
         set_id: &str,
@@ -58,8 +60,8 @@ pub trait KeyVerifier {
 }
 
 impl<V: KeyVerifier> KeyVerifier for Arc<V> {
-    fn install(&self, set_id: &str, keys: Vec<Vec<u8>>) {
-        self.as_ref().install(set_id, keys)
+    fn install(&self, set_id: &str, keys: Vec<Vec<u8>>, ttl_s: u64) {
+        self.as_ref().install(set_id, keys, ttl_s)
     }
 
     fn verify(
@@ -86,9 +88,28 @@ impl<V: KeyVerifier> KeyVerifier for Arc<V> {
     }
 }
 
+struct Held {
+    keys: Vec<Vec<u8>>,
+    until: Instant,
+}
+
+struct Book {
+    sets: HashMap<String, Held>,
+    purged: Instant,
+}
+
+impl Default for Book {
+    fn default() -> Self {
+        Self {
+            sets: HashMap::new(),
+            purged: Instant::now(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct SoftVerifier {
-    sets: Mutex<HashMap<String, Vec<Vec<u8>>>>,
+    book: Mutex<Book>,
     share: Option<Share>,
 }
 
@@ -98,15 +119,26 @@ impl SoftVerifier {
     }
     pub fn shared(share: Share) -> Self {
         Self {
-            sets: Mutex::default(),
+            book: Mutex::default(),
             share: Some(share),
         }
+    }
+
+    pub fn held(&self) -> usize {
+        self.book.lock().unwrap().sets.len()
     }
 }
 
 impl KeyVerifier for SoftVerifier {
-    fn install(&self, set_id: &str, keys: Vec<Vec<u8>>) {
-        self.sets.lock().unwrap().insert(set_id.to_string(), keys);
+    fn install(&self, set_id: &str, keys: Vec<Vec<u8>>, ttl_s: u64) {
+        let now = Instant::now();
+        let mut book = self.book.lock().unwrap();
+        if now.duration_since(book.purged) >= PURGE_EVERY {
+            book.sets.retain(|_, h| h.until > now);
+            book.purged = now;
+        }
+        let until = now + Duration::from_secs(ttl_s);
+        book.sets.insert(set_id.to_string(), Held { keys, until });
     }
 
     fn verify(
@@ -117,10 +149,12 @@ impl KeyVerifier for SoftVerifier {
         ep_id: &str,
         mac_hex: &str,
     ) -> Result<(), VerifyError> {
-        let sets = self.sets.lock().unwrap();
-        let key = sets
+        let book = self.book.lock().unwrap();
+        let key = book
+            .sets
             .get(set_id)
-            .and_then(|k| k.get(idx as usize))
+            .filter(|h| h.until > Instant::now())
+            .and_then(|h| h.keys.get(idx as usize))
             .ok_or(VerifyError::NoKey)?;
         let got = hex::decode(mac_hex).map_err(|_| VerifyError::BadMac)?;
         let mut mac = HmacSha256::new_from_slice(key).map_err(|_| VerifyError::NoKey)?;
@@ -148,15 +182,24 @@ impl KeyVerifier for SoftVerifier {
             return false;
         };
         let mut c = s.conn.clone();
-        let got: Option<Vec<u8>> = redis::cmd("GET")
-            .arg(format!("{SHARE_PREFIX}{set_id}"))
+        let key = format!("{SHARE_PREFIX}{set_id}");
+        let got: Result<(Option<Vec<u8>>, i64), _> = redis::pipe()
+            .cmd("GET")
+            .arg(&key)
+            .cmd("TTL")
+            .arg(&key)
             .query_async(&mut c)
-            .await
-            .unwrap_or(None);
-        let Some(keys) = got.and_then(|b| s.wrapper.unwrap(&b)) else {
+            .await;
+        let Ok((Some(blob), left)) = got else {
             return false;
         };
-        self.install(set_id, keys.iter().map(|k| k.to_vec()).collect());
+        let (Some(keys), Ok(left)) = (s.wrapper.unwrap(&blob), u64::try_from(left)) else {
+            return false;
+        };
+        if left == 0 {
+            return false;
+        }
+        self.install(set_id, keys.iter().map(|k| k.to_vec()).collect(), left);
         true
     }
 }
@@ -167,6 +210,7 @@ mod tests {
 
     const SET: &str = "s-1";
     const EP: &str = "ep-0001";
+    const LIFE_S: u64 = 1500;
     const NONCE: &[u8] = b"0123456789abcdef0123456789abcdef";
 
     fn mac_of(key: &[u8], nonce: &[u8], ep: &str) -> String {
@@ -178,7 +222,7 @@ mod tests {
 
     fn ready() -> SoftVerifier {
         let v = SoftVerifier::new();
-        v.install(SET, vec![vec![1; 32], vec![2; 32]]);
+        v.install(SET, vec![vec![1; 32], vec![2; 32]], LIFE_S);
         v
     }
 
@@ -251,10 +295,35 @@ mod tests {
     }
 
     #[test]
+    fn expired() {
+        let v = SoftVerifier::new();
+        v.install(SET, vec![vec![1; 32]], 0);
+        let m = mac_of(&[1; 32], NONCE, EP);
+        assert_eq!(v.verify(SET, 0, NONCE, EP, &m), Err(VerifyError::NoKey));
+    }
+
+    #[test]
+    fn purged() {
+        let v = SoftVerifier::new();
+        v.install("old", vec![vec![1; 32]], 0);
+        v.book.lock().unwrap().purged -= PURGE_EVERY;
+        v.install(SET, vec![vec![1; 32]], LIFE_S);
+        assert_eq!(v.held(), 1);
+    }
+
+    #[test]
+    fn kept() {
+        let v = SoftVerifier::new();
+        v.install("old", vec![vec![1; 32]], 0);
+        v.install(SET, vec![vec![1; 32]], LIFE_S);
+        assert_eq!(v.held(), 2);
+    }
+
+    #[test]
     fn rfc4231() {
         let key = [0x0b; 20];
         let v = SoftVerifier::new();
-        v.install(SET, vec![key.to_vec()]);
+        v.install(SET, vec![key.to_vec()], LIFE_S);
         let want = "b0344c61d8db38535ca8afceaf0bf12b881dc200c9833da726e9376c2e32cff7";
         assert_eq!(v.verify(SET, 0, b"Hi ", "There", want), Ok(()));
     }
@@ -301,7 +370,7 @@ mod share_tests {
     }
 
     async fn issued(a: &SoftVerifier, id: &str) {
-        a.install(id, keys().iter().map(|k| k.to_vec()).collect());
+        a.install(id, keys().iter().map(|k| k.to_vec()).collect(), TTL);
         let blob = KeyWrapper::new(KEK).wrap(&keys());
         assert!(a.publish(id, &blob, TTL).await);
     }

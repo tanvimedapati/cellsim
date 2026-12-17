@@ -652,7 +652,7 @@ mod tests {
                 .store_set(&id, &set, COUNT, t, t + LIFE_S)
                 .await
                 .unwrap();
-            verifier.install(&set, (0..COUNT).map(key).collect());
+            verifier.install(&set, (0..COUNT).map(key).collect(), LIFE_S);
         }
         let auth = Authenticator::new(
             nonces,

@@ -210,6 +210,8 @@ mod tests {
         hex::encode(m.finalize().into_bytes())
     }
 
+    const HELD_S: u64 = 1500;
+
     async fn rig_with(ttl: u64, issued: u64, expires: u64) -> Rig {
         let cfg = Settings::parse(LAB_1K, "lab-1k").unwrap();
         let (port, user, db) = (cfg.db.pg_port, &cfg.db.pg_user, &cfg.db.cell_db);
@@ -237,7 +239,7 @@ mod tests {
             .await
             .unwrap();
         let verifier = SoftVerifier::new();
-        verifier.install(&set, (0..COUNT).map(key).collect());
+        verifier.install(&set, (0..COUNT).map(key).collect(), HELD_S);
         let auth = Authenticator::new(nonces, verifier, ledger, ttl, cfg.auth.nonce_bytes);
         Rig {
             auth,
