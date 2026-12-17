@@ -817,6 +817,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "gcp-stub"
+version = "0.1.0"
+dependencies = [
+ "axum",
+ "common",
+ "http-body-util",
+ "serde",
+ "serde_json",
+ "thiserror 1.0.69",
+ "tokio",
+ "toml",
+ "tower",
+]
+
+[[package]]
 name = "generic-array"
 version = "0.14.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"

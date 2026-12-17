@@ -3,7 +3,7 @@ resolver = "2"
 members = [
   "crates/proto", "crates/common", "crates/scenarios",
   "crates/sim-ep", "crates/epm", "crates/cpol", "crates/cgw",
-  "crates/rcp-stub", "crates/eki-stub", "crates/ctl", "crates/dash", "crates/fleetd",
+  "crates/rcp-stub", "crates/eki-stub", "crates/gcp-stub", "crates/ctl", "crates/dash", "crates/fleetd",
 ]
 
 [workspace.package]
