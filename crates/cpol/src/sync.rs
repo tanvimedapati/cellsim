@@ -58,6 +58,38 @@ impl<N: Notify> BundleSync<N> {
         serde_json::from_slice(&raw.body).map_err(|e| refuse(ErrorCode::PolicyStale, e))
     }
 
+    pub async fn restore(&self) -> Result<usize, ErrorReply> {
+        let mut restored = 0;
+        for held in self.store.all() {
+            let tenant = held.bundle.tenant.clone();
+            let key = format!("{BUNDLE_KEY_PREFIX}{tenant}");
+            let present = self
+                .notify
+                .has(&key)
+                .await
+                .map_err(|e| refuse(ErrorCode::UpstreamUnavailable, e.0))?;
+            if present {
+                continue;
+            }
+            let text = serde_json::to_string(&held.signed)
+                .map_err(|e| refuse(ErrorCode::Overloaded, e))?;
+            self.notify
+                .store(&key, &text)
+                .await
+                .map_err(|e| refuse(ErrorCode::UpstreamUnavailable, e.0))?;
+            let notice = serde_json::to_string(&PolicyNotice {
+                ver: held.signed.ver,
+            })
+            .map_err(|e| refuse(ErrorCode::Overloaded, e))?;
+            self.notify
+                .publish(&format!("{POLICY_CHANNEL_PREFIX}{tenant}"), &notice)
+                .await
+                .map_err(|e| refuse(ErrorCode::UpstreamUnavailable, e.0))?;
+            restored += 1;
+        }
+        Ok(restored)
+    }
+
     pub async fn pull(&self, tenant: &str, want: u64) -> Result<u64, ErrorReply> {
         if self.store.ver(tenant).is_some_and(|v| v >= want) {
             return Ok(self.store.ver(tenant).unwrap_or(want));

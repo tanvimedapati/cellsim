@@ -30,6 +30,8 @@ pub struct Ports {
 pub struct Db {
     pub pg_port: u16,
     pub redis_port: u16,
+    #[serde(default = "resync_s")]
+    pub bundle_resync_s: u64,
     pub cell_db: String,
     pub rcp_db: String,
     pub pg_user: String,
@@ -61,6 +63,27 @@ pub struct Keys {
 pub struct Session {
     pub keepalive_s: u64,
     pub missed_keepalives: u32,
+    #[serde(default = "push_mode")]
+    pub mode: String,
+}
+
+const RESYNC_S: u64 = 5;
+
+fn resync_s() -> u64 {
+    RESYNC_S
+}
+
+pub const PUSH_MODE: &str = "push";
+pub const PULL_MODE: &str = "pull";
+
+fn push_mode() -> String {
+    PUSH_MODE.to_string()
+}
+
+impl Session {
+    pub fn pull(&self) -> bool {
+        self.mode == PULL_MODE
+    }
 }
 
 #[derive(Debug, Clone, Deserialize)]

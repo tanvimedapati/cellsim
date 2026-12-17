@@ -1,5 +1,5 @@
-use redis::aio::MultiplexedConnection;
-use redis::{Client, RedisError};
+use redis::aio::ConnectionManager;
+use redis::RedisError;
 use std::future::Future;
 
 const KEY_PREFIX: &str = "nonce:";
@@ -27,13 +27,12 @@ pub trait NonceStore {
 
 #[derive(Clone)]
 pub struct RedisNonceStore {
-    conn: MultiplexedConnection,
+    conn: ConnectionManager,
 }
 
 impl RedisNonceStore {
     pub async fn connect(host: &str, port: u16) -> Result<Self, NonceError> {
-        let client = Client::open(format!("redis://{host}:{port}"))?;
-        let conn = client.get_multiplexed_async_connection().await?;
+        let conn = common::redis_conn::connect(host, port).await?;
         Ok(Self { conn })
     }
 }

@@ -1,8 +1,7 @@
 use eki_stub::source::KEY_LEN;
 use eki_stub::wrap::KeyWrapper;
 use hmac::{Hmac, Mac};
-use redis::aio::MultiplexedConnection;
-use redis::Client;
+use redis::aio::ConnectionManager;
 use sha2::Sha256;
 use std::collections::HashMap;
 use std::future::Future;
@@ -10,7 +9,7 @@ use std::sync::{Arc, Mutex};
 const SHARE_PREFIX: &str = "keyset:";
 type HmacSha256 = Hmac<Sha256>;
 pub struct Share {
-    conn: MultiplexedConnection,
+    conn: ConnectionManager,
     wrapper: KeyWrapper,
 }
 
@@ -20,8 +19,7 @@ impl Share {
         port: u16,
         kek: [u8; KEY_LEN],
     ) -> Result<Self, redis::RedisError> {
-        let client = Client::open(format!("redis://{host}:{port}"))?;
-        let conn = client.get_multiplexed_async_connection().await?;
+        let conn = common::redis_conn::connect(host, port).await?;
         Ok(Self {
             conn,
             wrapper: KeyWrapper::new(kek),
@@ -265,6 +263,7 @@ mod tests {
 mod share_tests {
     use super::*;
     use common::config::Settings;
+    use redis::Client;
     use std::sync::atomic::{AtomicU32, Ordering};
 
     const LAB: &str = include_str!("../../../config/lab-1k.toml");

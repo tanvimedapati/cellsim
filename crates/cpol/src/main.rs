@@ -78,6 +78,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         store.clone(),
         notify,
     ));
+    let every = std::time::Duration::from_secs(cfg.db.bundle_resync_s);
+    let healer = sync.clone();
+    tokio::spawn(async move {
+        loop {
+            match healer.restore().await {
+                Ok(0) => {}
+                Ok(n) => println!("restored {n} bundles to redis"),
+                Err(e) => eprintln!("bundle restore failed: {e:?}"),
+            }
+            tokio::time::sleep(every).await;
+        }
+    });
     metrics::install(SocketAddr::from((BIND_IP, cfg.ports.metrics_cpol)))?;
     let addr = SocketAddr::from((BIND_IP, cfg.ports.cpol));
     let listener = tokio::net::TcpListener::bind(addr).await?;

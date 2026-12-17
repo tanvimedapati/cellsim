@@ -8,13 +8,16 @@ use proto::policy::SignedBundle;
 use proto::regional::{
     ControlEvent, ControlKind, BUNDLE_KEY_PREFIX, CONTROL_CHANNEL, POLICY_CHANNEL_PREFIX,
 };
-use redis::aio::MultiplexedConnection;
+use redis::aio::ConnectionManager;
 use redis::{AsyncCommands, Client};
 use std::sync::Arc;
 use std::time::Duration;
 
 const RETRY: Duration = Duration::from_secs(1);
 const SUSPEND_REASON: &str = "suspended by admin";
+const REISSUE_REASON: &str = "new keys issued by admin";
+const REVOKED_EVENT: &str = "keys.revoked";
+const REISSUED_EVENT: &str = "keys.reissue";
 
 #[derive(Debug)]
 pub struct SubError(pub String);
@@ -27,7 +30,7 @@ impl From<redis::RedisError> for SubError {
 
 pub struct Subscriber<E> {
     client: Client,
-    conn: MultiplexedConnection,
+    conn: ConnectionManager,
     endpoints: E,
     bundles: Arc<MemBundles>,
     registry: Registry,
@@ -46,7 +49,7 @@ impl<E: EndpointStore + Send + Sync + 'static> Subscriber<E> {
         public_hex: String,
     ) -> Result<Self, SubError> {
         let client = Client::open(format!("redis://{host}:{port}"))?;
-        let conn = client.get_multiplexed_async_connection().await?;
+        let conn = common::redis_conn::connect(host, port).await?;
         Ok(Self {
             client,
             conn,
@@ -96,6 +99,34 @@ impl<E: EndpointStore + Send + Sync + 'static> Subscriber<E> {
 
     pub async fn on_control(&self, ev: ControlEvent) -> Result<(), SubError> {
         let Some(ep) = ev.ep_id else { return Ok(()) };
+        match ev.kind {
+            ControlKind::RevokeKeyset => {
+                let n = self
+                    .endpoints
+                    .revoke_keys(&ep)
+                    .await
+                    .map_err(|e| SubError(e.0))?;
+                let _ = self
+                    .endpoints
+                    .audit_once(&ep, REVOKED_EVENT, &format!("{n} sets"))
+                    .await;
+                return Ok(());
+            }
+            ControlKind::IssueKeyset => {
+                let _ = self.endpoints.audit_once(&ep, REISSUED_EVENT, "").await;
+                let again = EpPush::Reauth {
+                    reason: REISSUE_REASON.into(),
+                };
+                if !self.registry.push_ep(&ep, again) {
+                    self.endpoints
+                        .revoke_keys(&ep)
+                        .await
+                        .map_err(|e| SubError(e.0))?;
+                }
+                return Ok(());
+            }
+            _ => {}
+        }
         let status = match ev.kind {
             ControlKind::Suspend => EndpointStatus::Suspended,
             ControlKind::Resume => EndpointStatus::Active,
@@ -166,7 +197,7 @@ mod tests {
     struct Rig {
         sub: Subscriber<PgEndpoints>,
         eps: PgEndpoints,
-        conn: MultiplexedConnection,
+        conn: ConnectionManager,
         bundles: Arc<MemBundles>,
         registry: Registry,
         tenant: String,
@@ -291,6 +322,66 @@ mod tests {
     async fn missing() {
         let r = rig().await;
         assert!(r.sub.on_policy(&r.tenant).await.is_err());
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn issue() {
+        let mut r = rig().await;
+        let ev = ControlEvent {
+            kind: ControlKind::IssueKeyset,
+            tenant: r.tenant.clone(),
+            ep_id: Some(r.ep.clone()),
+        };
+        r.sub.on_control(ev).await.unwrap();
+        assert!(matches!(next(&mut r.rx).await, EpPush::Reauth { .. }));
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn revoke() {
+        let r = rig().await;
+        let ev = ControlEvent {
+            kind: ControlKind::RevokeKeyset,
+            tenant: r.tenant.clone(),
+            ep_id: Some(r.ep.clone()),
+        };
+        r.sub.on_control(ev).await.unwrap();
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn once() {
+        let r = rig().await;
+        let ev = || ControlEvent {
+            kind: ControlKind::IssueKeyset,
+            tenant: r.tenant.clone(),
+            ep_id: Some(r.ep.clone()),
+        };
+        r.sub.on_control(ev()).await.unwrap();
+        r.sub.on_control(ev()).await.unwrap();
+        let opts = sqlx::postgres::PgConnectOptions::new()
+            .host(HOST)
+            .port(Settings::parse(LAB_1K, "lab-1k").unwrap().db.pg_port)
+            .username("cellsim")
+            .database("cell");
+        let pool = sqlx::postgres::PgPoolOptions::new()
+            .connect_with(opts)
+            .await
+            .unwrap();
+        let n: i64 =
+            sqlx::query_scalar("SELECT count(*) FROM audit WHERE ep_id = $1 AND event = $2")
+                .bind(&r.ep)
+                .bind(REISSUED_EVENT)
+                .fetch_one(&pool)
+                .await
+                .unwrap();
+        assert_eq!(n, 1);
+        sqlx::query("DELETE FROM audit WHERE ep_id = $1")
+            .bind(&r.ep)
+            .execute(&pool)
+            .await
+            .unwrap();
         clean(&r).await;
     }
 

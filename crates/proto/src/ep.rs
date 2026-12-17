@@ -34,7 +34,11 @@ pub enum EpRequest {
     #[serde(rename = "ping")]
     Ping { tunnels: u32, policy_ver: u64 },
     #[serde(rename = "policy.get")]
-    PolicyGet { have_ver: u64 },
+    PolicyGet {
+        have_ver: u64,
+        #[serde(default)]
+        gz: bool,
+    },
     #[serde(rename = "policy.ack")]
     PolicyAck { ver: u64 },
     #[serde(rename = "suspend.ack")]
@@ -80,7 +84,13 @@ pub enum EpReply {
     #[serde(rename = "pong")]
     Pong { policy_ver: u64 },
     #[serde(rename = "policy.bundle")]
-    PolicyBundle { ver: u64, body: String, sig: String },
+    PolicyBundle {
+        ver: u64,
+        body: String,
+        sig: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        enc: Option<String>,
+    },
     #[serde(rename = "not_modified")]
     NotModified,
     #[serde(rename = "cert.ok")]
@@ -170,7 +180,14 @@ mod tests {
             tunnels: 2,
             policy_ver: 3,
         });
-        rt(EpRequest::PolicyGet { have_ver: 3 });
+        rt(EpRequest::PolicyGet {
+            have_ver: 3,
+            gz: false,
+        });
+        rt(EpRequest::PolicyGet {
+            have_ver: 3,
+            gz: true,
+        });
         rt(EpRequest::PolicyAck { ver: 4 });
         rt(EpRequest::SuspendAck);
         rt(EpRequest::CertRenew { csr: "c".into() });
@@ -216,6 +233,13 @@ mod tests {
             ver: 1,
             body: "b".into(),
             sig: "s".into(),
+            enc: None,
+        });
+        rt(EpReply::PolicyBundle {
+            ver: 1,
+            body: "b".into(),
+            sig: "s".into(),
+            enc: Some("gzip".into()),
         });
         rt(EpReply::NotModified);
         rt(EpReply::CertOk {

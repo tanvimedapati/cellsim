@@ -8,6 +8,7 @@ use crate::store;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use common::metrics::{result_of, Dir, Meter};
+use common::squeeze;
 use eki_stub::source::KEY_LEN;
 use eki_stub::wrap::KeyWrapper;
 use hmac::{Hmac, Mac};
@@ -24,6 +25,10 @@ use time::OffsetDateTime;
 const AGENT_VER: &str = "sim-0.1";
 const MODULE: &str = "sim-ep";
 const RENEW_RETRY: Duration = Duration::from_secs(30);
+const POLICY_RETRY: Duration = Duration::from_secs(15);
+const POLICY_JITTER_MS: u64 = 10_000;
+const POLICY_TRIES: u32 = 8;
+const NAME_HASH_STEP: u64 = 31;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
@@ -86,6 +91,7 @@ pub struct PeerPlan {
 pub struct RenewPlan {
     pub at_s: u64,
     pub not_after_s: u64,
+    pub period_s: u64,
 }
 
 #[derive(Debug, Clone)]
@@ -117,6 +123,9 @@ pub struct Agent {
     policy: LocalPolicy,
     server_ver: u64,
     tried_ver: u64,
+    policy_want: u64,
+    policy_retry: Option<tokio::time::Instant>,
+    policy_tries: u32,
     suspended: bool,
     pub renewed: Option<Renewed>,
     pub on_ack: Option<Arc<AtomicU64>>,
@@ -157,6 +166,9 @@ impl Agent {
             policy: LocalPolicy::new(cfg_pub),
             server_ver: 0,
             tried_ver: 0,
+            policy_want: 0,
+            policy_retry: None,
+            policy_tries: 0,
             suspended: false,
             renewed: None,
             on_ack: None,
@@ -198,7 +210,7 @@ impl Agent {
                 ..
             } => {
                 self.server_ver = policy_ver;
-                self.ping_every = Duration::from_secs(keepalive_s);
+                self.ping_every = self.keepalive(keepalive_s);
                 if self.cfg.auth_every.is_none() {
                     self.auth_every = Duration::from_secs(auth_interval_s);
                 }
@@ -240,18 +252,31 @@ impl Agent {
         }
         let req = EpRequest::PolicyGet {
             have_ver: self.policy.ver(),
+            gz: true,
         };
         match self.ask(recorder::POLICY_GET, req).await? {
-            EpReply::PolicyBundle { ver, body, sig } => match self.policy.apply(ver, &body, &sig) {
-                Ok(()) => {
-                    self.adopt();
-                    self.acknowledge(ver).await
+            EpReply::PolicyBundle {
+                ver,
+                body,
+                sig,
+                enc,
+            } => {
+                let plain = match enc.as_deref() {
+                    None => Some(body),
+                    Some(squeeze::GZIP) => squeeze::unpack(&body),
+                    Some(_) => None,
+                };
+                match plain.map(|p| self.policy.apply(ver, &p, &sig)) {
+                    Some(Ok(())) => {
+                        self.adopt();
+                        self.acknowledge(ver).await
+                    }
+                    _ => {
+                        self.stats.policy_rejected += 1;
+                        Ok(())
+                    }
                 }
-                Err(_) => {
-                    self.stats.policy_rejected += 1;
-                    Ok(())
-                }
-            },
+            }
             EpReply::NotModified => Ok(()),
             other => Err(refused(other)),
         }
@@ -264,33 +289,89 @@ impl Agent {
         if self.cfg.auth_every.is_none() {
             self.auth_every = Duration::from_secs(b.auth.interval_s);
         }
-        self.ping_every = Duration::from_secs(b.keepalive_s);
+        self.ping_every = self.keepalive(b.keepalive_s);
+    }
+
+    fn keepalive(&self, secs: u64) -> Duration {
+        if self.link.is_pull() {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(secs)
+        }
+    }
+
+    fn mark_suspended(&mut self) {
+        self.stats.suspended_at_ms = Some(now_ms());
+        self.suspended = true;
+        if let Some(c) = &self.on_suspend {
+            c.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    async fn after_pull(&mut self, out: &Result<u32, AgentError>) {
+        match out {
+            Ok(_) => {
+                let _ = self.sync_policy(self.policy.ver() + 1).await;
+            }
+            Err(AgentError::Refused(ErrorCode::Suspended)) => self.mark_suspended(),
+            Err(AgentError::Refused(
+                ErrorCode::BadMac | ErrorCode::KeyUsed | ErrorCode::KeysetExpired,
+            )) => self.ring.clear(),
+            Err(_) => {}
+        }
+        self.link.end_cycle();
+    }
+
+    fn retry_delay(&self) -> Duration {
+        let hash = self.cfg.ep_id.bytes().fold(0u64, |a, b| {
+            a.wrapping_mul(NAME_HASH_STEP).wrapping_add(u64::from(b))
+        });
+        POLICY_RETRY + Duration::from_millis(hash % POLICY_JITTER_MS)
+    }
+
+    async fn fetch_policy(&mut self, ver: u64) {
+        self.policy_want = self.policy_want.max(ver);
+        let want = self.policy_want;
+        if self.stats.last_acked_ver >= want {
+            self.policy_retry = None;
+            return;
+        }
+        match self.sync_policy(want).await {
+            Ok(()) => {
+                self.tried_ver = want;
+                self.policy_retry = None;
+                self.policy_tries = 0;
+            }
+            Err(_) => {
+                self.policy_tries += 1;
+                self.policy_retry = (self.policy_tries < POLICY_TRIES)
+                    .then(|| tokio::time::Instant::now() + self.retry_delay());
+            }
+        }
     }
 
     async fn catch_up(&mut self) {
         let want = self.server_ver;
-        if want > self.policy.ver() && want > self.tried_ver {
-            self.tried_ver = want;
-            let _ = self.sync_policy(want).await;
+        if want > self.policy.ver() && want > self.tried_ver && self.policy_retry.is_none() {
+            self.fetch_policy(want).await;
         }
     }
 
     async fn on_push(&mut self, push: EpPush) -> Result<(), AgentError> {
         match push {
             EpPush::PolicyUpdate { ver } => {
-                let _ = self.sync_policy(ver).await;
+                self.fetch_policy(ver).await;
                 Ok(())
             }
             EpPush::Suspend { .. } => {
-                self.stats.suspended_at_ms = Some(now_ms());
-                self.suspended = true;
-                if let Some(c) = &self.on_suspend {
-                    c.fetch_add(1, Ordering::Relaxed);
-                }
+                self.mark_suspended();
                 let _ = self.ask(recorder::SUSPEND_ACK, EpRequest::SuspendAck).await;
                 Ok(())
             }
-            EpPush::Reauth { .. } => Ok(()),
+            EpPush::Reauth { .. } => {
+                let _ = self.keyset(KeysetReason::Expired).await;
+                Ok(())
+            }
         }
     }
 
@@ -361,6 +442,9 @@ impl Agent {
                 });
                 self.stats.renewed += 1;
                 self.stats.renewed_at_s = Some(now_s());
+                if let Some(r) = &self.renewed {
+                    self.link.use_identity(&r.cert_pem, &r.key_pem);
+                }
                 true
             }
             _ => {
@@ -562,7 +646,10 @@ impl Agent {
             } else {
                 next_auth.min(next_ping)
             };
-            for due in [next_peer, next_renew].into_iter().flatten() {
+            for due in [next_peer, next_renew, self.policy_retry]
+                .into_iter()
+                .flatten()
+            {
                 wake = wake.min(due);
             }
             if until.is_some_and(|u| wake >= u) {
@@ -578,7 +665,10 @@ impl Agent {
             }
             let now = tokio::time::Instant::now();
             if now >= next_auth {
-                let _ = self.auth_once().await;
+                let out = self.auth_once().await;
+                if self.link.is_pull() {
+                    self.after_pull(&out).await;
+                }
                 tick(&self.stats);
                 next_auth += self.auth_every;
                 left -= 1;
@@ -588,9 +678,14 @@ impl Agent {
                 let every = self.cfg.peer.as_ref().map(|p| p.every);
                 next_peer = every.map(|e| due + e);
             }
+            if self.policy_retry.is_some_and(|d| now >= d) {
+                self.policy_retry = None;
+                self.fetch_policy(0).await;
+            }
             if next_renew.is_some_and(|d| now >= d) {
+                let period = self.cfg.renew.map(|r| Duration::from_secs(r.period_s));
                 next_renew = if self.renew_cert().await {
-                    None
+                    period.map(|p| now + p)
                 } else {
                     Some(now + RENEW_RETRY)
                 };
@@ -600,6 +695,7 @@ impl Agent {
                 self.catch_up().await;
                 next_ping += self.ping_every;
             }
+            self.link.end_cycle();
         }
         Ok(())
     }

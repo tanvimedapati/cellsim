@@ -1,5 +1,20 @@
 use common::sign::verify;
 use proto::policy::PolicyBundle;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
+static PARSED: OnceLock<Mutex<HashMap<String, Arc<PolicyBundle>>>> = OnceLock::new();
+
+fn shared(sig: &str, body: &str) -> Result<Arc<PolicyBundle>, PolicyError> {
+    let mut seen = PARSED.get_or_init(Default::default).lock().unwrap();
+    if let Some(b) = seen.get(sig) {
+        return Ok(b.clone());
+    }
+    let b: PolicyBundle = serde_json::from_str(body).map_err(|_| PolicyError::Body)?;
+    let b = Arc::new(b);
+    seen.insert(sig.to_string(), b.clone());
+    Ok(b)
+}
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum PolicyError {
@@ -11,7 +26,7 @@ pub enum PolicyError {
 pub struct LocalPolicy {
     public_hex: String,
     ver: u64,
-    bundle: Option<PolicyBundle>,
+    bundle: Option<Arc<PolicyBundle>>,
 }
 
 impl LocalPolicy {
@@ -28,14 +43,14 @@ impl LocalPolicy {
     }
 
     pub fn bundle(&self) -> Option<&PolicyBundle> {
-        self.bundle.as_ref()
+        self.bundle.as_deref()
     }
 
     pub fn apply(&mut self, ver: u64, body: &str, sig: &str) -> Result<(), PolicyError> {
         if !verify(&self.public_hex, body, sig) {
             return Err(PolicyError::Signature);
         }
-        let bundle: PolicyBundle = serde_json::from_str(body).map_err(|_| PolicyError::Body)?;
+        let bundle = shared(sig, body)?;
         if bundle.ver != ver {
             return Err(PolicyError::Body);
         }
@@ -96,6 +111,16 @@ mod tests {
         assert_eq!(p.apply(2, &body, &sign(&SEED, &body)), Ok(()));
         assert_eq!(p.ver(), 2);
         assert_eq!(p.bundle().unwrap().ver, 2);
+    }
+
+    #[test]
+    fn one_copy() {
+        let (mut a, mut b) = (local(), local());
+        let body = bundle(2);
+        let sig = sign(&SEED, &body);
+        assert_eq!(a.apply(2, &body, &sig), Ok(()));
+        assert_eq!(b.apply(2, &body, &sig), Ok(()));
+        assert!(std::ptr::eq(a.bundle().unwrap(), b.bundle().unwrap()));
     }
 
     #[test]

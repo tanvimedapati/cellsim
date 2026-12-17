@@ -58,6 +58,10 @@ impl BundleStore {
         self.mem.lock().unwrap().get(tenant).cloned()
     }
 
+    pub fn all(&self) -> Vec<Arc<Held>> {
+        self.mem.lock().unwrap().values().cloned().collect()
+    }
+
     pub fn ver(&self, tenant: &str) -> Option<u64> {
         self.get(tenant).map(|h| h.signed.ver)
     }

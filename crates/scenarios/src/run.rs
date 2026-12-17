@@ -124,12 +124,19 @@ pub async fn steady(cfg: &Settings, out: &Path) -> Result<Vec<CheckResult>, Stri
     printer.abort();
     let audit = audit::double_use(cfg).await?;
     let t = &cfg.targets;
+    let grace = checks::grace_s(cfg);
     let results = vec![
         checks::steady(&res, t),
         checks::single_use(&audit, &replays),
         checks::keyset_cycle(&res, t, ck.keysets_needed),
-        checks::policy_push(&res, sent.at_ms, sent.ver, fleet_n, cfg.policy.ack_target_s),
-        checks::suspend(&res, suspended_at, ck.suspend_count, t.suspend_s),
+        checks::policy_push(
+            &res,
+            sent.at_ms,
+            sent.ver,
+            fleet_n,
+            cfg.policy.ack_target_s + grace,
+        ),
+        checks::suspend(&res, suspended_at, ck.suspend_count, t.suspend_s + grace),
         checks::peers(&res, t),
         checks::certs(&res),
     ];

@@ -12,13 +12,15 @@ use crate::session::Handler;
 use crate::verify::KeyVerifier;
 use common::ids::EpId;
 use common::metrics::Meter;
+use common::squeeze;
 use cpol::engine::Ctx;
 use proto::admin::EndpointStatus;
 use proto::ep::{EpReply, EpRequest};
 use proto::error::{ErrorCode, ErrorReply};
 use proto::policy::{Action, DecideReq, Decision, PolicyBundle};
 use proto::regional::{CertReq, PeerReq};
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
 
 const SESSION_BYTES: usize = 8;
 const CERT_RENEW: &str = "cert.renew";
@@ -36,6 +38,7 @@ pub struct CellHandler<E, F, N, V, L, B, R> {
     challenge_retry_s: u64,
     acks: Arc<Acks>,
     policy: Policy,
+    packed: Mutex<HashMap<String, (u64, Arc<String>)>>,
 }
 
 #[derive(Clone, Copy)]
@@ -86,6 +89,7 @@ where
             challenge_retry_s,
             acks: Arc::new(Acks::default()),
             policy: Policy::Local,
+            packed: Mutex::default(),
         }
     }
 
@@ -291,7 +295,19 @@ where
         }
     }
 
-    fn policy_get(&self, rec: &EpRecord, have_ver: u64) -> EpReply {
+    fn packed_body(&self, tenant: &str, ver: u64, body: &str) -> Arc<String> {
+        let mut cache = self.packed.lock().unwrap();
+        if let Some((v, text)) = cache.get(tenant) {
+            if *v == ver {
+                return text.clone();
+            }
+        }
+        let text = Arc::new(squeeze::pack(body));
+        cache.insert(tenant.to_string(), (ver, text.clone()));
+        text
+    }
+
+    fn policy_get(&self, rec: &EpRecord, have_ver: u64, gz: bool) -> EpReply {
         if rec.status == EndpointStatus::Suspended {
             return refuse(ErrorCode::Suspended, "endpoint is suspended");
         }
@@ -301,10 +317,20 @@ where
         if signed.ver <= have_ver {
             return EpReply::NotModified;
         }
+        if gz && signed.body.len() >= squeeze::MIN_BYTES {
+            let body = self.packed_body(&rec.tenant, signed.ver, &signed.body);
+            return EpReply::PolicyBundle {
+                ver: signed.ver,
+                body: body.as_ref().clone(),
+                sig: signed.sig.clone(),
+                enc: Some(squeeze::GZIP.to_string()),
+            };
+        }
         EpReply::PolicyBundle {
             ver: signed.ver,
             body: signed.body.clone(),
             sig: signed.sig.clone(),
+            enc: None,
         }
     }
 
@@ -436,7 +462,7 @@ where
                 None => self.answer(id, &bundle, (&nonce, &set_id, idx, &mac)).await,
             },
             EpRequest::KeysetGet { .. } => self.keyset(id, &rec, &bundle).await,
-            EpRequest::PolicyGet { have_ver } => self.policy_get(&rec, have_ver),
+            EpRequest::PolicyGet { have_ver, gz } => self.policy_get(&rec, have_ver, gz),
             EpRequest::PolicyAck { ver } => self.policy_ack(id, &rec, ver).await,
             EpRequest::CertRenew { csr } => self.cert(id, &rec, &bundle, &csr).await,
             EpRequest::PeerLookup { addr } => self.peer(id, &rec, &bundle, &addr).await,
@@ -1101,6 +1127,23 @@ mod tests {
         r.bundles.put_signed(&key, seal(ver)).unwrap();
     }
 
+    const MEMBERS: usize = 2000;
+    const MIN_RATIO: usize = 3;
+
+    fn put_big(r: &Rig, ver: u64) {
+        let mut b = sample(TENANT, ver);
+        let ids = (1..=MEMBERS).map(|n| format!("ep-{n:04}")).collect();
+        b.groups.insert("finance".into(), ids);
+        let body = serde_json::to_string(&b).unwrap();
+        let signed = proto::policy::SignedBundle {
+            ver,
+            sig: common::sign::sign(&POLICY_KEY, &body),
+            body,
+        };
+        let key = common::sign::public_hex(&POLICY_KEY);
+        r.bundles.put_signed(&key, signed).unwrap();
+    }
+
     async fn acked(r: &Rig) -> i64 {
         sqlx::query_scalar("SELECT policy_ver_acked FROM endpoints WHERE ep_id = $1")
             .bind(r.ep.as_str())
@@ -1110,11 +1153,81 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn bundle_small() {
+        let r = rig().await;
+        put_signed(&r, VER + 1);
+        match ask(
+            &r,
+            EpRequest::PolicyGet {
+                have_ver: VER,
+                gz: true,
+            },
+        )
+        .await
+        {
+            EpReply::PolicyBundle { enc, body, .. } => {
+                assert_eq!(enc, None);
+                assert!(body.starts_with('{'));
+            }
+            other => panic!("{other:?}"),
+        }
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn bundle_gz() {
+        let r = rig().await;
+        put_big(&r, VER + 1);
+        match ask(
+            &r,
+            EpRequest::PolicyGet {
+                have_ver: VER,
+                gz: true,
+            },
+        )
+        .await
+        {
+            EpReply::PolicyBundle { body, sig, enc, .. } => {
+                assert_eq!(enc.as_deref(), Some(squeeze::GZIP));
+                let plain = squeeze::unpack(&body).unwrap();
+                let key = common::sign::public_hex(&POLICY_KEY);
+                assert!(common::sign::verify(&key, &plain, &sig));
+                assert!(body.len() * MIN_RATIO < plain.len());
+            }
+            other => panic!("{other:?}"),
+        }
+        match ask(
+            &r,
+            EpRequest::PolicyGet {
+                have_ver: VER,
+                gz: false,
+            },
+        )
+        .await
+        {
+            EpReply::PolicyBundle { body, enc, .. } => {
+                assert_eq!(enc, None);
+                assert!(body.starts_with('{'));
+            }
+            other => panic!("{other:?}"),
+        }
+        clean(&r).await;
+    }
+
+    #[tokio::test]
     async fn bundle_new() {
         let r = rig().await;
         put_signed(&r, VER + 1);
-        match ask(&r, EpRequest::PolicyGet { have_ver: VER }).await {
-            EpReply::PolicyBundle { ver, body, sig } => {
+        match ask(
+            &r,
+            EpRequest::PolicyGet {
+                have_ver: VER,
+                gz: false,
+            },
+        )
+        .await
+        {
+            EpReply::PolicyBundle { ver, body, sig, .. } => {
                 assert_eq!(ver, VER + 1);
                 let key = common::sign::public_hex(&POLICY_KEY);
                 assert!(common::sign::verify(&key, &body, &sig));
@@ -1128,7 +1241,10 @@ mod tests {
     async fn bundle_same() {
         let r = rig().await;
         put_signed(&r, VER + 1);
-        let req = EpRequest::PolicyGet { have_ver: VER + 1 };
+        let req = EpRequest::PolicyGet {
+            have_ver: VER + 1,
+            gz: false,
+        };
         assert_eq!(ask(&r, req).await, EpReply::NotModified);
         clean(&r).await;
     }
@@ -1136,7 +1252,10 @@ mod tests {
     #[tokio::test]
     async fn bundle_unsigned() {
         let r = rig().await;
-        let req = EpRequest::PolicyGet { have_ver: 0 };
+        let req = EpRequest::PolicyGet {
+            have_ver: 0,
+            gz: false,
+        };
         assert_eq!(ask(&r, req).await, EpReply::NotModified);
         clean(&r).await;
     }
@@ -1171,7 +1290,10 @@ mod tests {
             .await
             .unwrap();
         put_signed(&r, VER + 1);
-        let get = EpRequest::PolicyGet { have_ver: 0 };
+        let get = EpRequest::PolicyGet {
+            have_ver: 0,
+            gz: false,
+        };
         assert_eq!(code(&ask(&r, get).await), ErrorCode::Suspended);
         let ack = EpRequest::PolicyAck { ver: VER + 1 };
         assert_eq!(code(&ask(&r, ack).await), ErrorCode::Suspended);

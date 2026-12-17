@@ -1,5 +1,5 @@
-use redis::aio::MultiplexedConnection;
-use redis::{AsyncCommands, Client};
+use redis::aio::ConnectionManager;
+use redis::AsyncCommands;
 use std::future::Future;
 
 #[derive(Debug)]
@@ -14,21 +14,19 @@ pub trait Notify: Send + Sync {
         channel: &str,
         payload: &str,
     ) -> impl Future<Output = Result<(), NotifyError>> + Send;
+
+    fn has(&self, key: &str) -> impl Future<Output = Result<bool, NotifyError>> + Send;
 }
 
 #[derive(Clone)]
 pub struct RedisNotify {
-    conn: MultiplexedConnection,
+    conn: ConnectionManager,
 }
 
 impl RedisNotify {
     pub async fn connect(host: &str, port: u16) -> Result<Self, NotifyError> {
         let err = |e: redis::RedisError| NotifyError(e.to_string());
-        let client = Client::open(format!("redis://{host}:{port}")).map_err(err)?;
-        let conn = client
-            .get_multiplexed_async_connection()
-            .await
-            .map_err(err)?;
+        let conn = common::redis_conn::connect(host, port).await.map_err(err)?;
         Ok(Self { conn })
     }
 }
@@ -46,5 +44,10 @@ impl Notify for RedisNotify {
         c.publish::<_, _, ()>(channel, payload)
             .await
             .map_err(|e| NotifyError(e.to_string()))
+    }
+
+    async fn has(&self, key: &str) -> Result<bool, NotifyError> {
+        let mut c = self.conn.clone();
+        c.exists(key).await.map_err(|e| NotifyError(e.to_string()))
     }
 }

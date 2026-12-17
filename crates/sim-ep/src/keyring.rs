@@ -42,6 +42,10 @@ impl KeyRing {
         });
     }
 
+    pub fn clear(&mut self) {
+        self.set = None;
+    }
+
     pub fn left(&self) -> u32 {
         self.set
             .as_ref()

@@ -11,7 +11,7 @@ use proto::admin::{EndpointStatus, EndpointView, PolicyChange, TokenReply, Token
 use proto::ep::RegisterReply;
 use proto::error::{ErrorCode, ErrorReply};
 use proto::policy::SignedBundle;
-use proto::regional::{CertReply, CertReq, PeerInfo, PeerReq, RegisterReq, RCP_PEERS};
+use proto::regional::{CertReply, CertReq, ControlKind, PeerInfo, PeerReq, RegisterReq, RCP_PEERS};
 use serde::Deserialize;
 use std::sync::Arc;
 
@@ -61,6 +61,8 @@ pub fn router<C: Control + 'static>(app: Arc<App<C>>) -> Router {
         .route("/rcp/v1/policy/{tenant}", get(bundle::<C>).put(change::<C>))
         .route("/rcp/v1/endpoints/{ep}/suspend", post(suspend::<C>))
         .route("/rcp/v1/endpoints/{ep}/resume", post(resume::<C>))
+        .route("/rcp/v1/endpoints/{ep}/keys/revoke", post(revoke_keys::<C>))
+        .route("/rcp/v1/endpoints/{ep}/keys/issue", post(issue_keys::<C>))
         .with_state(app)
 }
 
@@ -150,6 +152,22 @@ async fn resume<C: Control + 'static>(
     Path(ep): Path<String>,
 ) -> Result<Json<EndpointView>, Failure> {
     let e = a.reg.set_status(&ep, EndpointStatus::Active)?;
+    Ok(Json(view(ep, e)))
+}
+
+async fn revoke_keys<C: Control + 'static>(
+    State(a): State<Arc<App<C>>>,
+    Path(ep): Path<String>,
+) -> Result<Json<EndpointView>, Failure> {
+    let e = a.reg.keys(&ep, ControlKind::RevokeKeyset)?;
+    Ok(Json(view(ep, e)))
+}
+
+async fn issue_keys<C: Control + 'static>(
+    State(a): State<Arc<App<C>>>,
+    Path(ep): Path<String>,
+) -> Result<Json<EndpointView>, Failure> {
+    let e = a.reg.keys(&ep, ControlKind::IssueKeyset)?;
     Ok(Json(view(ep, e)))
 }
 
@@ -396,6 +414,30 @@ mod tests {
             ]
         );
         assert_eq!(sent[1].2.as_deref(), Some("ep-0001"));
+    }
+
+    #[tokio::test]
+    async fn key_control() {
+        let rec = Arc::new(Rec::default());
+        let a = app_with(rec.clone());
+        let t = tokens(&a, 1).await;
+        post_json(&a, "/rcp/v1/register", body(&t[0], &csr())).await;
+        let (s, _) = send(&a, "POST", "/rcp/v1/endpoints/ep-0001/keys/revoke", "").await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _) = send(&a, "POST", "/rcp/v1/endpoints/ep-0001/keys/issue", "").await;
+        assert_eq!(s, StatusCode::OK);
+        let sent = rec.0.lock().unwrap();
+        let kinds: Vec<ControlKind> = sent.iter().skip(1).map(|m| m.0).collect();
+        assert_eq!(
+            kinds,
+            vec![ControlKind::RevokeKeyset, ControlKind::IssueKeyset]
+        );
+    }
+
+    #[tokio::test]
+    async fn key_control_unknown() {
+        let (s, _) = send(&app(), "POST", "/rcp/v1/endpoints/ep-9/keys/revoke", "").await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
     }
 
     #[tokio::test]

@@ -1,0 +1,77 @@
+[dash]
+listen = "127.0.0.1:18800"
+prometheus = "127.0.0.1:9091"
+fleetd = "127.0.0.1:18901"
+fleetd_token = "change-me-fleet"
+session_ttl_s = 28800
+page_size = 25
+low_keys_below = 2
+recent_window_s = 3600
+probe_timeout_ms = 800
+max_range_s = 86400
+default_range_s = 21600
+event_bucket_s = 30
+token_ttl_s = 14400
+
+[[cell]]
+name = "Large"
+id = "veltris"
+sim = "config/cells/veltris.toml"
+size = "large"
+capacity = 1000
+
+[[cell]]
+name = "Medium"
+id = "wavelabs"
+sim = "config/cells/wavelabs.toml"
+size = "medium"
+capacity = 300
+
+[[cell]]
+name = "Small"
+id = "westagile"
+sim = "config/cells/westagile.toml"
+size = "small"
+capacity = 100
+
+[[user]]
+name = "admin"
+password = "admin"
+role = "admin"
+tenant = ""
+console = "dash"
+
+[[user]]
+name = "viewer"
+password = "viewer"
+role = "viewer"
+tenant = ""
+console = "dash"
+
+[[user]]
+name = "veltris"
+password = "veltris"
+role = "tenant"
+tenant = "veltris"
+console = "dash"
+
+[[user]]
+name = "wavelabs"
+password = "wavelabs"
+role = "tenant"
+tenant = "wavelabs"
+console = "dash"
+
+[[user]]
+name = "westagile"
+password = "westagile"
+role = "tenant"
+tenant = "westagile-labs"
+console = "dash"
+
+[[user]]
+name = "admin"
+password = "adminpwd"
+role = "admin"
+tenant = ""
+console = "eki"

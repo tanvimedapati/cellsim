@@ -68,6 +68,11 @@ impl Notify for Mem {
             .push((channel.into(), payload.into()));
         Ok(())
     }
+
+    async fn has(&self, key: &str) -> Result<bool, NotifyError> {
+        let want = format!("set {key}");
+        Ok(self.0.lock().unwrap().iter().any(|(k, _)| *k == want))
+    }
 }
 
 async fn serve(app: axum::Router) -> SocketAddr {
@@ -96,6 +101,7 @@ fn clock() -> u64 {
 struct Rig {
     cpol: HttpClient,
     store: Arc<BundleStore>,
+    sync: Arc<BundleSync<Mem>>,
     notes: Mem,
     served: Arc<Mutex<SignedBundle>>,
 }
@@ -115,11 +121,12 @@ async fn rig(rcp_up: bool) -> Rig {
         store.clone(),
         notes.clone(),
     ));
-    let api = Arc::new(Api::new(store.clone(), sync, clock));
+    let api = Arc::new(Api::new(store.clone(), sync.clone(), clock));
     let addr = serve(router(api)).await;
     Rig {
         cpol: HttpClient::plain(addr, WAIT),
         store,
+        sync,
         notes,
         served,
     }
@@ -247,6 +254,26 @@ async fn repeated() {
     let r = rig(true).await;
     assert_eq!(changed(&r, 1).await, HTTP_OK);
     assert_eq!(changed(&r, 1).await, HTTP_OK);
+    assert_eq!(r.notes.0.lock().unwrap().len(), 2);
+}
+
+#[tokio::test]
+async fn healed() {
+    let r = rig(true).await;
+    changed(&r, 1).await;
+    r.notes.0.lock().unwrap().clear();
+    assert_eq!(r.sync.restore().await.unwrap(), 1);
+    let notes = r.notes.0.lock().unwrap().clone();
+    assert_eq!(notes.len(), 2);
+    assert_eq!(notes[0].0, format!("set bundle:{TENANT}"));
+    assert_eq!(notes[1].0, format!("policy:{TENANT}"));
+}
+
+#[tokio::test]
+async fn healthy() {
+    let r = rig(true).await;
+    changed(&r, 1).await;
+    assert_eq!(r.sync.restore().await.unwrap(), 0);
     assert_eq!(r.notes.0.lock().unwrap().len(), 2);
 }
 

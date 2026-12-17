@@ -33,6 +33,8 @@ const HAPROXY_CONF: &str = "haproxy.cfg";
 const HAPROXY_MAXCONN: u32 = 100_000;
 const HAPROXY_CONNECT_S: u32 = 5;
 const HAPROXY_IDLE_S: u32 = 3600;
+const OPEN_FILES: u32 = 65_536;
+const RAISE_LIMIT: &str = "ulimit -n \"$0\" && exec \"$@\"";
 const DAY_S: u64 = 86_400;
 const HOUR_S: u64 = 3600;
 const MIN_S: u64 = 60;
@@ -121,7 +123,7 @@ impl Cell {
         }
         let _ = std::fs::write(self.pids(), "");
         let _ = Command::new("docker")
-            .args(["rm", "-f", HAPROXY_NAME])
+            .args(["rm", "-f", &self.haproxy_name()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();
@@ -155,8 +157,12 @@ impl Cell {
 
     fn spawn(&mut self, name: &str, tag: &str, extra: Option<String>) -> Result<(), Fail> {
         let log = File::create(self.out.join(format!("{tag}.log")))?;
-        let mut cmd = Command::new(self.bin.join(name));
-        cmd.arg(&self.config);
+        let mut cmd = Command::new("sh");
+        cmd.arg("-c")
+            .arg(RAISE_LIMIT)
+            .arg(OPEN_FILES.to_string())
+            .arg(self.bin.join(name))
+            .arg(&self.config);
         if let Some(e) = extra {
             cmd.arg(e);
         }
@@ -183,12 +189,21 @@ impl Cell {
             } else {
                 format!("{EPM}-{}", i + 1)
             };
-            self.spawn(EPM, &tag, Some(ip.to_string()))?;
+            let bind = if ips.len() == 1 {
+                self.cfg.run.epm_host
+            } else {
+                IpAddr::V4(*ip)
+            };
+            self.spawn(EPM, &tag, Some(bind.to_string()))?;
         }
         if ips.len() > 1 {
             self.haproxy(&ips)?;
         }
         Ok(())
+    }
+
+    fn haproxy_name(&self) -> String {
+        format!("{HAPROXY_NAME}-{}", self.cfg.run.cell_id)
     }
 
     fn haproxy(&self, ips: &[Ipv4Addr]) -> Result<(), Fail> {
@@ -206,7 +221,7 @@ impl Cell {
                 "-d",
                 "--rm",
                 "--name",
-                HAPROXY_NAME,
+                &self.haproxy_name(),
                 "--network",
                 "host",
             ])
@@ -293,7 +308,7 @@ impl Cell {
         }
         self.kids.clear();
         let _ = Command::new("docker")
-            .args(["rm", "-f", HAPROXY_NAME])
+            .args(["rm", "-f", &self.haproxy_name()])
             .stdout(Stdio::null())
             .stderr(Stdio::null())
             .status();

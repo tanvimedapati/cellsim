@@ -1,13 +1,14 @@
 use crate::push::Registry;
 use crate::server::Failure;
-use crate::session::{Handler, Out, Session, MODULE};
+use crate::session::{kind_name, now_ms, Handler, Out, Session, MODULE};
 use axum::extract::ws::{Message, WebSocket, WebSocketUpgrade};
 use axum::extract::{Extension, State};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
 use axum::Router;
 use common::ids::EpId;
 use common::metrics::{Dir, Meter};
+use proto::envelope::Envelope;
 use proto::ep::{EpPush, EpReply, EpRequest};
 use proto::error::{ErrorCode, ErrorReply};
 use std::sync::atomic::{AtomicI64, Ordering};
@@ -15,6 +16,7 @@ use std::sync::Arc;
 use tokio::sync::mpsc;
 
 pub const MAX_FRAME_BYTES: usize = 64 * 1024;
+pub const CALL_PATH: &str = "/v1/ep/call";
 const QUEUE: usize = 32;
 const SUSPEND_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
 const OPEN: &str = "ws.open";
@@ -51,6 +53,7 @@ pub fn ep_router_with<H: Handler + Send + Sync + 'static>(
 ) -> Router {
     Router::new()
         .route("/v1/ep", get(upgrade::<H>))
+        .route(CALL_PATH, post(call::<H>))
         .with_state(Arc::new(Hub { handler, registry }))
 }
 
@@ -69,6 +72,33 @@ async fn upgrade<H: Handler + Send + Sync + 'static>(
     meter.request(OPEN, Dir::Reply, common::metrics::OK);
     ws.max_message_size(MAX_FRAME_BYTES)
         .on_upgrade(move |socket| pump(socket, ep, hub))
+}
+
+async fn call<H: Handler + Send + Sync + 'static>(
+    State(hub): State<Arc<Hub<H>>>,
+    Extension(peer): Extension<Peer>,
+    body: String,
+) -> Response {
+    let Some(ep) = peer.0 else {
+        let why = ErrorReply::new(ErrorCode::CertRequired, "a client certificate is required");
+        return Failure(why).into_response();
+    };
+    if body.len() > MAX_FRAME_BYTES {
+        return axum::http::StatusCode::PAYLOAD_TOO_LARGE.into_response();
+    }
+    let Ok(req) = serde_json::from_str::<Envelope<EpRequest>>(&body) else {
+        Meter::new(MODULE).request("unreadable", Dir::In, "bad");
+        return axum::http::StatusCode::BAD_REQUEST.into_response();
+    };
+    let meter = Meter::new(MODULE);
+    let kind = kind_name(&req.msg);
+    meter.request(kind, Dir::In, common::metrics::OK);
+    let started = std::time::Instant::now();
+    let reply = hub.handler.handle(&ep, req.msg.clone()).await;
+    let ok = !matches!(reply, EpReply::Error(_));
+    meter.request(kind, Dir::Reply, common::metrics::result_of(ok));
+    meter.timed(kind, started.elapsed());
+    axum::Json(req.reply(now_ms(), reply)).into_response()
 }
 
 fn text_of<T: serde::Serialize>(msg: &T) -> Option<Message> {
@@ -379,5 +409,47 @@ mod tests {
         })
         .await;
         assert!(freed.is_ok(), "session not released");
+    }
+
+    async fn post(addr: SocketAddr, body: &str) -> (u16, String) {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let mut tcp = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let req = format!(
+            "POST {CALL_PATH} HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        );
+        tcp.write_all(req.as_bytes()).await.unwrap();
+        let mut raw = String::new();
+        tokio::time::timeout(WAIT, tcp.read_to_string(&mut raw))
+            .await
+            .unwrap()
+            .unwrap();
+        let code = raw.split_whitespace().nth(1).unwrap().parse().unwrap();
+        let body = raw.split("\r\n\r\n").nth(1).unwrap_or_default().to_string();
+        (code, body)
+    }
+
+    #[tokio::test]
+    async fn call_answers() {
+        let addr = serve(Arc::new(Echo), Some("ep-7")).await;
+        let (code, body) = post(addr, &ping_with("z9")).await;
+        assert_eq!(code, 200);
+        assert!(body.contains("\"id\":\"z9\""));
+        assert!(body.contains("pong"));
+        assert!(body.contains("\"policy_ver\":7"));
+    }
+
+    #[tokio::test]
+    async fn call_needs_cert() {
+        let addr = serve(Arc::new(Echo), None).await;
+        let (code, _) = post(addr, &ping_with("z9")).await;
+        assert_eq!(code, StatusCode::UNAUTHORIZED.as_u16());
+    }
+
+    #[tokio::test]
+    async fn call_bad_body() {
+        let addr = serve(Arc::new(Echo), Some("ep-7")).await;
+        let (code, _) = post(addr, "not json").await;
+        assert_eq!(code, StatusCode::BAD_REQUEST.as_u16());
     }
 }

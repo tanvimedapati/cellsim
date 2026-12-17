@@ -6,6 +6,7 @@ use std::future::Future;
 const POOL_SIZE: u32 = 8;
 const ACTIVE: &str = "active";
 const SUSPENDED: &str = "suspended";
+const ONCE_WINDOW_S: i64 = 10;
 
 #[derive(Debug)]
 pub struct EndpointError(pub String);
@@ -71,11 +72,20 @@ pub trait EndpointStore {
         detail: &str,
     ) -> impl Future<Output = Result<(), EndpointError>> + Send;
 
+    fn audit_once(
+        &self,
+        ep_id: &str,
+        event: &str,
+        detail: &str,
+    ) -> impl Future<Output = Result<(), EndpointError>> + Send;
+
     fn set_serial(
         &self,
         ep_id: &str,
         serial: &str,
     ) -> impl Future<Output = Result<(), EndpointError>> + Send;
+
+    fn revoke_keys(&self, ep_id: &str) -> impl Future<Output = Result<u64, EndpointError>> + Send;
 }
 
 #[derive(Clone)]
@@ -167,6 +177,41 @@ impl EndpointStore for PgEndpoints {
             .execute(&self.pool)
             .await?;
         Ok(())
+    }
+
+    async fn audit_once(
+        &self,
+        ep_id: &str,
+        event: &str,
+        detail: &str,
+    ) -> Result<(), EndpointError> {
+        let mut tx = self.pool.begin().await?;
+        sqlx::query("SELECT pg_advisory_xact_lock(hashtext($1 || '/' || $2))")
+            .bind(ep_id)
+            .bind(event)
+            .execute(&mut *tx)
+            .await?;
+        sqlx::query(
+            "INSERT INTO audit (ep_id, event, detail) SELECT $1, $2, $3 WHERE NOT EXISTS (SELECT 1 FROM audit WHERE ep_id = $1 AND event = $2 AND ts > now() - make_interval(secs => ($4::bigint)::int))",
+        )
+        .bind(ep_id)
+        .bind(event)
+        .bind(detail)
+        .bind(ONCE_WINDOW_S)
+        .execute(&mut *tx)
+        .await?;
+        tx.commit().await?;
+        Ok(())
+    }
+
+    async fn revoke_keys(&self, ep_id: &str) -> Result<u64, EndpointError> {
+        let done = sqlx::query(
+            "UPDATE key_sets SET state = 'revoked' WHERE ep_id = $1 AND state = 'active'",
+        )
+        .bind(ep_id)
+        .execute(&self.pool)
+        .await?;
+        Ok(done.rows_affected())
     }
 
     async fn set_serial(&self, ep_id: &str, serial: &str) -> Result<(), EndpointError> {

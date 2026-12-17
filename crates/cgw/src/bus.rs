@@ -1,5 +1,5 @@
-use redis::aio::MultiplexedConnection;
-use redis::{AsyncCommands, Client};
+use redis::aio::ConnectionManager;
+use redis::AsyncCommands;
 use std::future::Future;
 
 #[derive(Debug)]
@@ -23,14 +23,13 @@ pub trait Bus: Send + Sync {
 
 #[derive(Clone)]
 pub struct RedisBus {
-    conn: MultiplexedConnection,
+    conn: ConnectionManager,
 }
 
 impl RedisBus {
     pub async fn connect(host: &str, port: u16) -> Result<Self, BusError> {
-        let client = Client::open(format!("redis://{host}:{port}"))?;
         Ok(Self {
-            conn: client.get_multiplexed_async_connection().await?,
+            conn: common::redis_conn::connect(host, port).await?,
         })
     }
 }

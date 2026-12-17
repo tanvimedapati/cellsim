@@ -86,6 +86,7 @@ pub enum ControlKind {
     Suspend,
     Resume,
     RevokeKeyset,
+    IssueKeyset,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

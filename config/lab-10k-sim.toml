@@ -1,0 +1,98 @@
+[run]
+cell_id = "cell-1"
+data_dir = "/home/ubuntu/sim-ep-run/data"
+epm_host = "172.16.6.43"
+epm_instances = 2
+
+[ports]
+epm_https = 18701
+cgw_local = 18702
+cpol = 18703
+rcp_stub = 18704
+eki_stub = 18705
+cell_control = 18706
+metrics_epm = 18711
+metrics_cgw = 18712
+metrics_cpol = 18713
+metrics_rcp = 18714
+metrics_eki = 18715
+metrics_sim = 18716
+
+[db]
+pg_port = 18732
+redis_port = 18733
+cell_db = "cell"
+rcp_db = "rcp"
+pg_user = "cellsim"
+
+[tls]
+dir = "/home/ubuntu/sim-ep-run/tls"
+client_cert_days = 1
+
+[auth]
+interval_s = 600
+max_failures = 5
+lockout_s = 300
+nonce_ttl_s = 30
+nonce_bytes = 32
+
+[keys]
+set_size = 5
+threshold = 2
+ttl_s = 1500
+
+[session]
+keepalive_s = 60
+missed_keepalives = 2
+
+[cert]
+life_s = 3600
+renew_fraction = 0.8
+
+[policy]
+ack_target_s = 60
+offline_max_s = 3600
+cpol_fallback_s = 30
+
+[fleet]
+endpoints = 10000
+ramp_per_s = 100
+start_delay_max_s = 10
+
+[targets]
+auth_p99_ms = 500
+error_rate = 0.001
+keyset_p99_ms = 2000
+register_p99_ms = 2000
+suspend_s = 60
+peer_p99_ms = 500
+
+[checks]
+steady_s = 3900
+policy_at_s = 2400
+suspend_at_s = 3750
+suspend_count = 1000
+keysets_needed = 3
+replay_endpoints = 50
+replay_rounds = 2
+replay_at_s = 1800
+peer_at_s = 2500
+peer_spread_s = 600
+peer_every_s = 3600
+peer_other_group = "ops"
+peer_cross_share = 0.1
+reg_valid = 10000
+reg_per_s = 50
+reg_reused = 100
+reg_expired = 100
+reg_expired_ttl_s = 1
+reg_sample = 100
+token_ttl_s = 14400
+tenant = "T1"
+group = "finance"
+
+
+[remote]
+cell_id = "cell-2"
+endpoints = 100
+tenant = "T1"

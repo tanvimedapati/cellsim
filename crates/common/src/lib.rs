@@ -5,6 +5,8 @@ pub mod ids;
 pub mod metrics;
 pub mod pki;
 pub mod policy;
+pub mod redis_conn;
 pub mod serve;
 pub mod sign;
+pub mod squeeze;
 pub mod tls;

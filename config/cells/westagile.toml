@@ -1,0 +1,99 @@
+[run]
+cell_id = "cell-westagile"
+data_dir = "/home/ubuntu/cell-sim-run/cells/westagile"
+epm_host = "172.16.6.43"
+epm_instances = 1
+
+[ports]
+epm_https = 19301
+cgw_local = 19302
+cpol = 19303
+rcp_stub = 19304
+eki_stub = 19305
+cell_control = 19306
+metrics_epm = 19311
+metrics_cgw = 19312
+metrics_cpol = 19313
+metrics_rcp = 19314
+metrics_eki = 19315
+metrics_sim = 19316
+
+[db]
+pg_port = 18732
+redis_port = 19330
+cell_db = "cell_westagile"
+rcp_db = "rcp_westagile"
+pg_user = "cellsim"
+
+[tls]
+dir = "/home/ubuntu/cell-sim-run/cells/westagile/tls"
+client_cert_days = 1
+
+[auth]
+interval_s = 600
+max_failures = 5
+lockout_s = 300
+nonce_ttl_s = 30
+nonce_bytes = 32
+
+[keys]
+set_size = 5
+threshold = 2
+ttl_s = 1500
+
+[session]
+keepalive_s = 60
+missed_keepalives = 2
+mode = "pull"
+
+[cert]
+life_s = 3600
+renew_fraction = 0.8
+
+[policy]
+ack_target_s = 60
+offline_max_s = 3600
+cpol_fallback_s = 30
+
+[fleet]
+endpoints = 1
+ramp_per_s = 50
+start_delay_max_s = 10
+
+[targets]
+auth_p99_ms = 500
+error_rate = 0.001
+keyset_p99_ms = 2000
+register_p99_ms = 2000
+suspend_s = 60
+peer_p99_ms = 500
+
+[checks]
+steady_s = 3900
+policy_at_s = 2400
+suspend_at_s = 3750
+suspend_count = 100
+keysets_needed = 3
+replay_endpoints = 50
+replay_rounds = 2
+replay_at_s = 1800
+peer_at_s = 60
+peer_spread_s = 120
+peer_every_s = 120
+peer_other_group = "ops"
+peer_cross_share = 0.0
+reg_valid = 10000
+reg_per_s = 50
+reg_reused = 100
+reg_expired = 100
+reg_expired_ttl_s = 1
+reg_sample = 100
+token_ttl_s = 14400
+tenant = "westagile"
+group = "finance"
+
+
+[remote]
+cell_id = "cell-westagile-peer"
+endpoints = 100
+tenant = "westagile"

@@ -93,6 +93,39 @@ impl Admin {
         })
     }
 
+    pub async fn act(&self, action: &str, eps: &[String]) -> Result<u64, String> {
+        let at_ms = now_ms();
+        for ep in eps {
+            let raw = self
+                .http
+                .post(&format!("{ENDPOINTS}/{ep}/{action}"), Vec::new())
+                .await
+                .map_err(|e| e.to_string())?;
+            if raw.status != OK {
+                return Err(format!("{action} {ep} answered {}", raw.status));
+            }
+        }
+        Ok(at_ms)
+    }
+
+    pub async fn publish(&self, tenant: &str, change: &PolicyChange) -> Result<Sent, String> {
+        let body = serde_json::to_vec(change).map_err(|e| e.to_string())?;
+        let at_ms = now_ms();
+        let raw = self
+            .http
+            .put(&format!("{POLICY}/{tenant}"), body)
+            .await
+            .map_err(|e| e.to_string())?;
+        if raw.status != OK {
+            return Err(format!("policy change answered {}", raw.status));
+        }
+        let signed: SignedBundle = serde_json::from_slice(&raw.body).map_err(|e| e.to_string())?;
+        Ok(Sent {
+            at_ms,
+            ver: signed.ver,
+        })
+    }
+
     pub async fn suspend(&self, eps: &[String]) -> Result<u64, String> {
         let at_ms = now_ms();
         for ep in eps {

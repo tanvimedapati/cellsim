@@ -1,5 +1,5 @@
 use crate::audit::DoubleUse;
-use common::config::{Checks, Targets};
+use common::config::{Checks, Settings, Targets};
 use proto::error::ErrorCode;
 use serde::Serialize;
 use sim_ep::burst::BurstReport;
@@ -119,6 +119,14 @@ pub fn keyset_cycle(res: &Results, t: &Targets, need: u64) -> CheckResult {
     );
     c.need("out of keys", res.out_of_keys, res.out_of_keys == 0);
     c
+}
+
+pub fn grace_s(cfg: &Settings) -> u64 {
+    if cfg.session.pull() {
+        cfg.auth.interval_s
+    } else {
+        0
+    }
 }
 
 pub fn policy_push(
@@ -622,5 +630,20 @@ mod tests {
         let mut r = good();
         r.peer_cross_allowed_ok = 0;
         assert!(!peers(&r, &settings().targets).pass);
+    }
+
+    #[test]
+    fn push_has_no_grace() {
+        let cfg = settings();
+        assert!(!cfg.session.pull());
+        assert_eq!(grace_s(&cfg), 0);
+    }
+
+    #[test]
+    fn pull_waits_one_interval() {
+        let mut cfg = settings();
+        cfg.session.mode = common::config::PULL_MODE.to_string();
+        assert!(cfg.session.pull());
+        assert_eq!(grace_s(&cfg), cfg.auth.interval_s);
     }
 }

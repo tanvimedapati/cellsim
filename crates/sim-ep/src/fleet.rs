@@ -2,7 +2,7 @@ use crate::agent::{
     now_s, Agent, AgentError, PeerPlan, RenewPlan, Settings as AgentSettings, Stats,
 };
 use crate::identity::new_identity;
-use crate::link::Link;
+use crate::link::{Link, LinkError};
 use crate::peers;
 use crate::recorder::{self, Recorder, Row};
 use crate::store::{self, Saved};
@@ -24,7 +24,7 @@ use std::time::Duration;
 use tokio::time::Instant;
 
 const FLEET_DIR: &str = "fleet";
-const STEP_WAIT: Duration = Duration::from_secs(10);
+const STEP_WAIT: Duration = Duration::from_secs(30);
 const REGISTER_PATH: &str = "/v1/register";
 const OS: &str = "linux";
 const AGENT_VER: &str = "sim-0.1";
@@ -56,6 +56,7 @@ pub struct Plan {
     pub policy_pub: String,
     pub peers: Option<PeerTiming>,
     pub renew_fraction: Option<f64>,
+    pub pull: bool,
 }
 
 #[derive(Clone)]
@@ -248,7 +249,7 @@ async fn refused_again(plan: &Plan, saved: &Saved) -> bool {
     let Ok(cfg) = tls::client_config(&plan.ca, Some(pair)) else {
         return false;
     };
-    let Ok(link) = Link::open(plan.addr, cfg, EPM_NAME, plan.step_wait).await else {
+    let Ok(link) = open_link(plan, cfg).await else {
         return false;
     };
     let mut agent = Agent::new(settings_for(plan, &saved.ep_id), link);
@@ -269,9 +270,7 @@ async fn session(
     out.registered = fresh;
     let pair = (saved.cert_pem.as_bytes(), saved.key_pem.as_bytes());
     let cfg = tls::client_config(&plan.ca, Some(pair)).map_err(|e| format!("{e:?}"))?;
-    let link = Link::open(plan.addr, cfg, EPM_NAME, plan.step_wait)
-        .await
-        .map_err(|e| e.to_string())?;
+    let link = open_link(plan, cfg).await.map_err(|e| e.to_string())?;
     let mut settings = settings_for(plan, &saved.ep_id);
     settings.peer = plan.peers.as_ref().map(|t| {
         let far = peers::choose(n, plan.count, t.remote_count, t.cross_share);
@@ -291,6 +290,7 @@ async fn session(
         .map(|(f, (from, to))| RenewPlan {
             at_s: from + ((to - from) as f64 * f) as u64,
             not_after_s: to,
+            period_s: ((to - from) as f64 * f) as u64,
         });
     let expiry = window.map(|w| w.1);
     out.cert_due = settings.renew.is_some_and(|r| r.at_s <= now_s() + left_s);
@@ -319,6 +319,16 @@ async fn session(
         return Ok(());
     }
     ran.map_err(|e| e.to_string())
+}
+
+pub async fn open_link(
+    plan: &Plan,
+    cfg: Arc<tokio_rustls::rustls::ClientConfig>,
+) -> Result<Link, LinkError> {
+    if plan.pull {
+        return Ok(Link::open_pull(plan.addr, cfg, EPM_NAME, plan.ca.clone()));
+    }
+    Link::open(plan.addr, cfg, EPM_NAME, plan.step_wait).await
 }
 
 pub fn policy_pub(cfg: &Settings) -> String {
@@ -359,6 +369,7 @@ pub fn plan_from_config(
             cross_share: cfg.checks.peer_cross_share,
         }),
         renew_fraction: Some(cfg.cert.renew_fraction),
+        pull: cfg.session.pull(),
     })
 }
 

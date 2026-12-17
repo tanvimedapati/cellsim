@@ -105,6 +105,12 @@ impl<C: Control> Registrar<C> {
         Ok(ep)
     }
 
+    pub fn keys(&self, ep_id: &str, kind: ControlKind) -> Result<Endpoint, RegError> {
+        let ep = self.lock().get(ep_id).cloned().ok_or(RegError::Unknown)?;
+        self.control.send(kind, &ep.tenant, Some(ep_id), None)?;
+        Ok(ep)
+    }
+
     pub fn policy_changed(&self, tenant: &str, ver: u64) -> Result<(), RegError> {
         Ok(self
             .control
