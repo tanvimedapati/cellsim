@@ -824,6 +824,8 @@ dependencies = [
  "axum",
  "common",
  "http-body-util",
+ "proto",
+ "rustls",
  "serde",
  "serde_json",
  "thiserror 1.0.69",

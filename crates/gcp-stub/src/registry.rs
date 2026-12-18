@@ -5,6 +5,8 @@ use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
 pub const MAX_NAME: usize = 63;
+const PRE_PREFIX: &str = "pre-";
+const PRE_DIGITS: usize = 4;
 
 #[derive(Debug, thiserror::Error, PartialEq, Eq)]
 pub enum RegistryError {
@@ -18,6 +20,8 @@ pub enum RegistryError {
     UnknownRegion,
     #[error("no region is registered")]
     NoRegion,
+    #[error("unknown tenant")]
+    UnknownTenant,
     #[error("store: {0}")]
     Store(String),
 }
@@ -44,10 +48,26 @@ pub struct TenantView {
     pub eki: String,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct Pre {
+    pub pre_id: String,
+    pub tenant: String,
+    pub label: String,
+    pub group: String,
+    pub region: String,
+    pub cell: Option<String>,
+    pub created_at_s: u64,
+    pub expires_at_s: u64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 struct State {
     regions: BTreeMap<String, Region>,
     tenants: BTreeMap<String, String>,
+    #[serde(default)]
+    pre: BTreeMap<String, Pre>,
+    #[serde(default)]
+    next_pre: u64,
 }
 
 pub struct Registry {
@@ -173,6 +193,59 @@ impl Registry {
         let view = next.load(name, &home).ok_or(RegistryError::UnknownRegion)?;
         self.commit(&mut guard, next)?;
         Ok(view)
+    }
+
+    pub fn remove_tenant(&self, name: &str) -> Result<bool, RegistryError> {
+        let mut guard = self.lock();
+        if !guard.tenants.contains_key(name) {
+            return Ok(false);
+        }
+        let mut next = guard.clone();
+        next.tenants.remove(name);
+        next.pre.retain(|_, p| p.tenant != name);
+        self.commit(&mut guard, next)?;
+        Ok(true)
+    }
+
+    pub fn next_pre(&self, tenant: &str) -> Result<(String, TenantView), RegistryError> {
+        let mut guard = self.lock();
+        let region = guard
+            .tenants
+            .get(tenant)
+            .cloned()
+            .ok_or(RegistryError::UnknownTenant)?;
+        let view = guard
+            .load(tenant, &region)
+            .ok_or(RegistryError::UnknownRegion)?;
+        let mut next = guard.clone();
+        next.next_pre += 1;
+        let id = format!("{PRE_PREFIX}{:0PRE_DIGITS$}", next.next_pre);
+        self.commit(&mut guard, next)?;
+        Ok((id, view))
+    }
+
+    pub fn record_pre(&self, pre: Pre) -> Result<(), RegistryError> {
+        let mut guard = self.lock();
+        let mut next = guard.clone();
+        next.pre.insert(pre.pre_id.clone(), pre);
+        self.commit(&mut guard, next)
+    }
+
+    pub fn pre(&self, id: &str) -> Option<Pre> {
+        self.lock().pre.get(id).cloned()
+    }
+
+    pub fn pres(&self, tenant: Option<&str>) -> Vec<Pre> {
+        self.lock()
+            .pre
+            .values()
+            .filter(|p| tenant.is_none_or(|t| p.tenant == t))
+            .cloned()
+            .collect()
+    }
+
+    pub fn region_rcp(&self, region: &str) -> Option<String> {
+        self.lock().regions.get(region).map(|r| r.rcp.clone())
     }
 
     pub fn tenant(&self, name: &str) -> Option<TenantView> {
@@ -319,6 +392,31 @@ mod tests {
         assert_eq!(r.tenant("t1").unwrap().region, "region-a");
         assert_eq!(r.regions().len(), 1);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn pre_goes_with_tenant() {
+        let r = two();
+        r.add_tenant("t1", None).unwrap();
+        let (id, home) = r.next_pre("t1").unwrap();
+        r.record_pre(Pre {
+            pre_id: id.clone(),
+            tenant: "t1".into(),
+            label: String::new(),
+            group: "g".into(),
+            region: home.region,
+            cell: None,
+            created_at_s: 1,
+            expires_at_s: 2,
+        })
+        .unwrap();
+        assert_eq!(r.pres(Some("t1")).len(), 1);
+        assert!(r.remove_tenant("t1").unwrap());
+        assert!(r.pre(&id).is_none());
+        assert!(matches!(
+            r.next_pre("t1"),
+            Err(RegistryError::UnknownTenant)
+        ));
     }
 
     #[test]

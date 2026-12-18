@@ -6,6 +6,8 @@ publish.workspace = true
 
 [dependencies]
 common.workspace = true
+proto.workspace = true
+rustls.workspace = true
 thiserror.workspace = true
 axum.workspace = true
 tokio.workspace = true

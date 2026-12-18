@@ -1,7 +1,9 @@
 mod auth;
+mod global;
 mod http;
 mod probe;
 mod prom;
+mod trace;
 
 use auth::{gate, Gate, Need, Sessions, User, Who};
 use axum::extract::{Extension, Path, Query, State};
@@ -42,6 +44,7 @@ macro_rules! made {
 }
 const HISTORY: usize = 20;
 const DRAIN_S: u64 = 3;
+const LOCAL: &str = "127.0.0.1";
 const KEEPALIVE_S: RangeInclusive<u64> = 5..=3600;
 const OFFLINE_S: RangeInclusive<u64> = 60..=86400;
 const MAX_FAILURES: RangeInclusive<u32> = 1..=20;
@@ -70,6 +73,7 @@ struct DashCfg {
     default_range_s: i64,
     event_bucket_s: i64,
     token_ttl_s: u64,
+    global: Option<global::GlobalCfg>,
 }
 
 #[derive(Deserialize)]
@@ -95,10 +99,12 @@ struct Cell {
     capacity: i64,
     sim: Settings,
     pool: PgPool,
+    region: Option<String>,
 }
 
 struct App {
     cells: Vec<Cell>,
+    global: Option<global::Global>,
     cfg: DashCfg,
     sessions: Arc<Sessions>,
 }
@@ -335,13 +341,18 @@ async fn health(a: &App, c: &Cell) -> Vec<probe::Part> {
     } else {
         list.push(("epm".into(), c.sim.run.epm_host.to_string(), p.metrics_epm));
     }
+    let home = c.sim.home.as_deref().map_or(p, |h| &h.ports);
+    let at = c
+        .region
+        .as_deref()
+        .map_or(String::new(), |r| format!(" ({r})"));
     for (name, port) in [
-        ("cgw", p.metrics_cgw),
-        ("cpol", p.metrics_cpol),
-        ("rcp-stub", p.metrics_rcp),
-        ("eki-stub", p.metrics_eki),
+        ("cgw".to_string(), p.metrics_cgw),
+        ("cpol".to_string(), p.metrics_cpol),
+        (format!("rcp-stub{at}"), home.metrics_rcp),
+        (format!("eki-stub{at}"), home.metrics_eki),
     ] {
-        list.push((name.into(), local.clone(), port));
+        list.push((name, local.clone(), port));
     }
     let mut out = Vec::new();
     for (name, host, port) in list {
@@ -490,7 +501,7 @@ async fn cell_cards(a: &App) -> Result<Vec<Value>, StatusCode> {
         .unwrap_or_default();
         let names: Vec<Value> = tenants.iter().map(|t| t["tenant"].clone()).collect();
         let free = (c.capacity - a.committed(c).await).max(0);
-        out.push(json!({"name": c.name, "size": c.size, "capacity": c.capacity, "free": free, "instances": c.sim.run.epm_instances, "mode": c.sim.session.mode, "addr": format!("{}:{}", c.sim.run.epm_host, c.sim.ports.epm_https),
+        out.push(json!({"name": c.name, "region": c.region, "size": c.size, "capacity": c.capacity, "free": free, "instances": c.sim.run.epm_instances, "mode": c.sim.session.mode, "addr": format!("{}:{}", c.sim.run.epm_host, c.sim.ports.epm_https),
             "endpoints": e, "keys": k, "parts": parts, "up": parts.iter().all(|p| p.up), "tenants": names}));
     }
     Ok(out)
@@ -511,11 +522,200 @@ async fn admin_cells(State(a): State<Shared>) -> Reply {
     Ok(Json(json!({"cells": cell_cards(&a).await?})).into_response())
 }
 
+async fn admin_regions(State(a): State<Shared>) -> Reply {
+    let wait = Duration::from_millis(a.cfg.probe_timeout_ms);
+    let (mut listed, mut placed, mut error) = (Vec::new(), Vec::new(), None);
+    if let Some(g) = &a.global {
+        match (g.regions().await, g.tenants().await) {
+            (Ok(r), Ok(t)) => (listed, placed) = (r, t),
+            (Err(e), _) | (_, Err(e)) => error = Some(e.msg),
+        }
+    }
+    let mut out = Vec::new();
+    for r in &listed {
+        let id = r["id"].as_str().unwrap_or_default();
+        let ports = a
+            .cells
+            .iter()
+            .find(|c| c.region.as_deref() == Some(id))
+            .and_then(|c| c.sim.home.as_deref())
+            .map(|h| (h.ports.metrics_rcp, h.ports.metrics_eki));
+        let (rcp_up, eki_up) = match ports {
+            Some((rp, ep)) => (
+                probe::part("rcp", LOCAL, rp, wait).await.up,
+                probe::part("eki", LOCAL, ep, wait).await.up,
+            ),
+            None => (false, false),
+        };
+        let cells: Vec<Value> = a
+            .cells
+            .iter()
+            .filter(|c| c.region.as_deref() == Some(id))
+            .map(|c| json!(c.name))
+            .collect();
+        let tenants: Vec<Value> = placed
+            .iter()
+            .filter(|t| t["region"].as_str() == Some(id))
+            .map(|t| t["name"].clone())
+            .collect();
+        out.push(json!({"id": id, "rcp": r["rcp"], "eki": r["eki"], "rcp_up": rcp_up, "eki_up": eki_up, "cells": cells, "tenants": tenants}));
+    }
+    Ok(Json(json!({"regions": out, "global": a.global.is_some(), "error": error})).into_response())
+}
+
+const TRACE_SQL: &str = "SELECT (SELECT count(*) FROM endpoints WHERE ep_id = $1)::bigint AS rows, (SELECT count(*) FROM key_sets WHERE ep_id = $1)::bigint AS sets, (SELECT count(*) FROM kauth k JOIN key_sets s USING (set_id) WHERE s.ep_id = $1 AND k.used_at IS NOT NULL)::bigint AS used, (SELECT count(*) FROM audit WHERE ep_id = $1 AND event = 'auth.ok')::bigint AS auths";
+const LABEL_MAX: usize = 64;
+
+fn cell_by_id<'a>(a: &'a App, cell_id: &str) -> Option<&'a Cell> {
+    a.cells.iter().find(|c| c.sim.run.cell_id == cell_id)
+}
+
+async fn traced(a: &App, mut v: Value) -> Value {
+    let cell = v["cell"].as_str().and_then(|id| cell_by_id(a, id));
+    let mut seen = trace::Seen {
+        registered: true,
+        enrolled: v["state"] == "enrolled",
+        certified: v["serial"].is_string(),
+        ..trace::Seen::default()
+    };
+    if let (Some(c), Some(ep)) = (cell, v["ep_id"].as_str()) {
+        if let Ok(row) = one_v(&c.pool, TRACE_SQL, &[ep], &[]).await {
+            let at = |k: &str| row[k].as_i64().unwrap_or(0) > 0;
+            seen.present = at("rows");
+            seen.key_set = at("sets");
+            seen.challenged = at("used");
+            seen.reported = at("auths");
+        }
+    }
+    v["cell_name"] = json!(cell.map(|c| c.name.clone()));
+    v["steps"] = json!(trace::steps(&seen));
+    v
+}
+
+async fn admin_enrolments(State(a): State<Shared>) -> Reply {
+    let g = a.global.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let list = g.pre_list().await.map_err(|e| {
+        eprintln!("enrolments: {}", e.msg);
+        StatusCode::BAD_GATEWAY
+    })?;
+    let mut out = Vec::new();
+    for v in list.into_iter().rev() {
+        out.push(traced(&a, v).await);
+    }
+    Ok(Json(json!({"enrolments": out})).into_response())
+}
+
+#[derive(Deserialize)]
+struct PreRegister {
+    tenant: String,
+    group: Option<String>,
+    label: Option<String>,
+}
+
+async fn preregister(
+    State(a): State<Shared>,
+    Extension(w): Extension<Who>,
+    Json(b): Json<PreRegister>,
+) -> Result<Json<Value>, Fail> {
+    let g = a
+        .global
+        .as_ref()
+        .ok_or_else(|| refuse(StatusCode::SERVICE_UNAVAILABLE, "no global control plane"))?;
+    let label = b.label.unwrap_or_default().trim().to_string();
+    if label.len() > LABEL_MAX || label.chars().any(char::is_control) {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "label is too long or has odd characters",
+        ));
+    }
+    let group = b
+        .group
+        .filter(|g| !g.is_empty())
+        .unwrap_or_else(|| DEFAULT_GROUP.into());
+    let v = g
+        .pre_register(&b.tenant, &group, &label)
+        .await
+        .map_err(gcp_fail)?;
+    if let Some(c) = v["cell"].as_str().and_then(|id| cell_by_id(&a, id)) {
+        note(
+            c,
+            &w,
+            "endpoint.preregister",
+            &format!(
+                "{} for {} ({label})",
+                v["pre_id"].as_str().unwrap_or(""),
+                b.tenant
+            ),
+        )
+        .await;
+    }
+    Ok(Json(traced(&a, v).await))
+}
+
+#[derive(Deserialize)]
+struct StartPre {
+    token: String,
+}
+
+async fn preregister_start(
+    State(a): State<Shared>,
+    Extension(w): Extension<Who>,
+    Path(pre): Path<String>,
+    Json(b): Json<StartPre>,
+) -> Result<Json<Value>, Fail> {
+    let g = a
+        .global
+        .as_ref()
+        .ok_or_else(|| refuse(StatusCode::SERVICE_UNAVAILABLE, "no global control plane"))?;
+    let list = g.pre_list().await.map_err(gcp_fail)?;
+    let v = list
+        .iter()
+        .find(|v| v["pre_id"].as_str() == Some(pre.as_str()))
+        .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "unknown pre-registered endpoint"))?;
+    if v["state"] != "pending" {
+        return Err(refuse(
+            StatusCode::CONFLICT,
+            "this credential is not pending",
+        ));
+    }
+    let c = v["cell"]
+        .as_str()
+        .and_then(|id| cell_by_id(&a, id))
+        .ok_or_else(|| {
+            refuse(
+                StatusCode::NOT_FOUND,
+                "its cell is not known to this dashboard",
+            )
+        })?;
+    let tenant = v["tenant"].as_str().unwrap_or_default();
+    let epm = format!("{}:{}", c.sim.run.epm_host, c.sim.ports.epm_https);
+    let body = json!({"id": pre, "cell": c.id, "tenant": tenant, "epm": epm, "tokens": [b.token]})
+        .to_string();
+    let (code, text) = http::call(
+        &a.cfg.fleetd,
+        "POST",
+        "/fleets",
+        &a.cfg.fleetd_token,
+        Some(&body),
+    )
+    .await
+    .map_err(|e| refuse(StatusCode::BAD_GATEWAY, e))?;
+    if code != 200 {
+        return Err(refuse(
+            StatusCode::BAD_GATEWAY,
+            format!("fleet agent said {code}: {text}"),
+        ));
+    }
+    note(c, &w, "endpoint.start", &format!("{pre} for {tenant}")).await;
+    done(json!({"fleet": pre}))
+}
+
 async fn admin_tenants(State(a): State<Shared>) -> Reply {
     let mut out = Vec::new();
     for c in &a.cells {
         for mut r in rows_v(&c.pool, TENANT_ROWS, &[], &[]).await? {
             r["cell"] = json!(c.name);
+            r["region"] = json!(c.region);
             out.push(r);
         }
     }
@@ -1061,9 +1261,45 @@ fn done(v: Value) -> Result<Json<Value>, Fail> {
 #[derive(Deserialize)]
 struct NewTenant {
     name: String,
-    cell: String,
+    cell: Option<String>,
+    region: Option<String>,
     endpoints: Option<usize>,
     policy: Option<PolicyIn>,
+}
+
+fn gcp_fail(e: global::Refused) -> Fail {
+    let status = match e.status {
+        400 | 404 => StatusCode::BAD_REQUEST,
+        409 => StatusCode::CONFLICT,
+        _ => StatusCode::BAD_GATEWAY,
+    };
+    refuse(status, e.msg)
+}
+
+async fn roomiest<'a>(a: &'a App, region: &str, want: usize) -> Option<&'a Cell> {
+    let mut best: Option<(&Cell, i64)> = None;
+    for c in a
+        .cells
+        .iter()
+        .filter(|c| c.region.as_deref() == Some(region))
+    {
+        let free = (c.capacity - a.committed(c).await).max(0);
+        if free >= want as i64 && best.is_none_or(|(_, f)| free > f) {
+            best = Some((c, free));
+        }
+    }
+    best.map(|(c, _)| c)
+}
+
+async fn undo(a: &App, name: &str, assigned: Option<&Cell>) {
+    if let Some(c) = assigned {
+        if let Ok(admin) = Admin::connect(&c.sim) {
+            let _ = admin.unassign(name).await;
+        }
+    }
+    if let Some(g) = &a.global {
+        let _ = g.remove(name).await;
+    }
 }
 
 async fn create_tenant(
@@ -1072,15 +1308,59 @@ async fn create_tenant(
     Json(b): Json<NewTenant>,
 ) -> Result<Json<Value>, Fail> {
     let name = clean_name(&b.name)?;
-    let c = a
-        .cell(&b.cell)
-        .ok_or_else(|| refuse(StatusCode::BAD_REQUEST, "unknown cell"))?;
     if a.cell_of(&name).await.is_some() {
         return Err(refuse(StatusCode::CONFLICT, "tenant already exists"));
     }
     let want = b.endpoints.unwrap_or(0);
-    room(&a, c, want).await?;
+    let named = match b.cell.as_deref().filter(|n| !n.is_empty()) {
+        Some(n) => Some(
+            a.cell(n)
+                .ok_or_else(|| refuse(StatusCode::BAD_REQUEST, "unknown cell"))?,
+        ),
+        None => None,
+    };
+    let mut placed = false;
+    let c = match &a.global {
+        None => named.ok_or_else(|| refuse(StatusCode::BAD_REQUEST, "choose a cell"))?,
+        Some(g) => {
+            let region = b
+                .region
+                .clone()
+                .filter(|r| !r.is_empty())
+                .or_else(|| named.and_then(|c| c.region.clone()));
+            let view = g.place(&name, region.as_deref()).await.map_err(gcp_fail)?;
+            placed = true;
+            let id = view["region"].as_str().unwrap_or_default().to_string();
+            let found = match named {
+                Some(c) if c.region.as_deref() == Some(id.as_str()) => Some(c),
+                Some(_) => None,
+                None => roomiest(&a, &id, want).await,
+            };
+            match found {
+                Some(c) => c,
+                None => {
+                    undo(&a, &name, None).await;
+                    return Err(refuse(
+                        StatusCode::BAD_REQUEST,
+                        format!("no cell in {id} can take this tenant"),
+                    ));
+                }
+            }
+        }
+    };
+    if let Err(e) = room(&a, c, want).await {
+        if placed {
+            undo(&a, &name, None).await;
+        }
+        return Err(e);
+    }
     let admin = Admin::connect(&c.sim).map_err(|e| refuse(StatusCode::BAD_GATEWAY, e))?;
+    if c.region.is_some() {
+        if let Err(e) = admin.assign(&name).await {
+            undo(&a, &name, None).await;
+            return Err(refuse(StatusCode::BAD_GATEWAY, e));
+        }
+    }
     let base = base_policy(c);
     let given = b.policy.clone().unwrap_or_default();
     let mut change = make_change(&base, &given)?;
@@ -1089,15 +1369,25 @@ async fn create_tenant(
         Some(list) => peer_rules(list)?,
         None => base.peers.clone(),
     });
-    let sent = admin
-        .publish(&name, &change)
-        .await
-        .map_err(|e| refuse(StatusCode::BAD_GATEWAY, e))?;
+    let sent = match admin.publish(&name, &change).await {
+        Ok(s) => s,
+        Err(e) => {
+            undo(&a, &name, c.region.as_ref().map(|_| c)).await;
+            return Err(refuse(StatusCode::BAD_GATEWAY, e));
+        }
+    };
     note(
         c,
         &w,
         "tenant.create",
-        &format!("{name} in {}, policy v{}", c.name, sent.ver),
+        &format!(
+            "{name} in {}{}, policy v{}",
+            c.name,
+            c.region
+                .as_deref()
+                .map_or(String::new(), |r| format!(" ({r})")),
+            sent.ver
+        ),
     )
     .await;
     let fleet = if want > 0 {
@@ -1106,7 +1396,7 @@ async fn create_tenant(
         None
     };
     done(
-        json!({"tenant": name, "cell": c.name, "policy": sent.ver, "fleet": fleet, "endpoints": want}),
+        json!({"tenant": name, "cell": c.name, "region": c.region, "policy": sent.ver, "fleet": fleet, "endpoints": want}),
     )
 }
 
@@ -1232,6 +1522,14 @@ async fn delete_tenant(
     tx.commit()
         .await
         .map_err(|e| refuse(StatusCode::INTERNAL_SERVER_ERROR, e))?;
+    if c.region.is_some() {
+        if let Ok(admin) = Admin::connect(&c.sim) {
+            let _ = admin.unassign(&tenant).await;
+        }
+    }
+    if let Some(g) = &a.global {
+        let _ = g.remove(&tenant).await;
+    }
     note(
         c,
         &w,
@@ -1421,13 +1719,21 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             id: c.id.clone(),
             size: c.size.clone(),
             capacity: c.capacity,
+            region: sim.home.as_ref().and_then(|h| h.run.region_id.clone()),
             sim,
             pool: p,
         });
     }
     let listen = file.dash.listen.clone();
+    let global = file
+        .dash
+        .global
+        .as_ref()
+        .map(global::Global::connect)
+        .transpose()?;
     let app = Arc::new(App {
         cells,
+        global,
         cfg: file.dash,
         sessions: sessions.clone(),
     });
@@ -1444,6 +1750,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/overview", get(admin_overview))
         .route("/tenants", get(admin_tenants))
         .route("/cells", get(admin_cells))
+        .route("/regions", get(admin_regions))
+        .route("/enrolments", get(admin_enrolments))
         .route("/series", get(admin_series))
         .route("/events", get(admin_events))
         .route("/audit", get(admin_audit))
@@ -1455,6 +1763,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/tenants", post(create_tenant))
         .route("/tenants/{tenant}", delete(delete_tenant))
         .route("/provision", post(provision))
+        .route("/preregister", post(preregister))
+        .route("/preregister/{pre}/start", post(preregister_start))
         .route("/act", post(act))
         .route("/policy", post(publish_policy))
         .route("/base-policy", get(base_policy_route))

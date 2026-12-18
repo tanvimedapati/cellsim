@@ -12,13 +12,23 @@ function CellCards({ cells, onPick }) {
   return <div className="cellcards">{cells.map(c => {
     const e = c.endpoints, pct = Math.min(100, (100 * (e.total || 0)) / c.capacity)
     return <div className="cellcard" key={c.name}>
-      <h4><span className={onPick ? 'link' : ''} onClick={() => onPick && onPick(c.name)}>{c.name}</span><span className="tag">up to {n(c.capacity)}</span><Badge ok={c.up} yes="Healthy" no="Degraded" /></h4>
+      <h4><span className={onPick ? 'link' : ''} onClick={() => onPick && onPick(c.name)}>{c.name}</span><span className="tag">up to {n(c.capacity)}</span>{c.region && <span className="tag">{c.region}</span>}<Badge ok={c.up} yes="Healthy" no="Degraded" /></h4>
       <small>{c.instances} epm instance{c.instances > 1 ? 's' : ''} · {c.addr}</small>
       <div className="meterbar"><i style={{ width: pct + '%' }} /></div>
       <small>{n(e.total)} of {n(c.capacity)} endpoints ({n(c.free)} free) · {n(e.active)} active · {n(e.suspended)} suspended</small><br />
       <small>Tenants: {c.tenants.length ? c.tenants.join(', ') : 'none yet'}</small>
     </div>
   })}</div>
+}
+
+function Regions() {
+  const { data: d, error } = useData('/admin/regions', 5000)
+  if (!d) return <Empty text={missing(error) || 'Loading'} />
+  if (!d.global) return <Empty text="Global control plane is not configured" />
+  return <>
+    {d.error && <p className="notice bad">{d.error}</p>}
+    <Table rows={d.regions} empty="No regions" cols={[['Region', r => r.id], ['RCP', r => <Badge ok={r.rcp_up} />], ['EKI', r => <Badge ok={r.eki_up} />], ['Cells', r => r.cells.join(', ') || 'none'], ['Tenants', r => r.tenants.join(', ') || 'none'], ['RCP address', r => r.rcp]]} />
+  </>
 }
 
 function Overview({ setTab, pickTenant }) {
@@ -33,6 +43,7 @@ function Overview({ setTab, pickTenant }) {
   return <>
     <Strip items={[['Cells up', up + ' / ' + d.cells.length], ['Tenants', n(e.tenants)], ['Endpoints', n(e.total), n(e.active) + ' active'], ['Suspended', n(e.suspended)],
       ['Seen in last hour', n(e.seen_recently)], ['Key sets active', n(k.sets_active), n(k.sets_revoked) + ' revoked'], ['Keys used', n(k.keys_used), n(k.keys_unused) + ' unused']]} />
+    <Section title="Regions" note="Each region runs its own RCP and EKI. The Global control plane decides which region a tenant lives in."><Regions /></Section>
     <Section title="Cells"><CellCards cells={d.cells} onPick={name => { setCell(name) }} /></Section>
     <Section title="Load by cell"><Bars names={['Active', 'Suspended']} unit="endpoints" items={d.cells.map(c => ({ label: c.name, parts: [c.endpoints.active || 0, c.endpoints.suspended || 0] }))} /></Section>
     <ScopeBar scope={scope} />
@@ -64,7 +75,7 @@ function Tenants({ pickTenant, canWrite }) {
       <Section title="Policy coverage"><Bars names={['On latest', 'Behind']} unit="endpoints" items={data.map(r => ({ label: r.tenant + ' v' + r.policy_ver, parts: [r.on_latest, r.endpoints - r.on_latest] }))} /></Section>
     </Grid>
     <Section title="All tenants" note="Select a tenant to see its data and manage its endpoints and keys.">
-      <Table rows={data} empty="No tenants yet. Create one under Operations." cols={[['Tenant', r => <span className="link" onClick={() => pickTenant(r.tenant)}>{r.tenant}</span>], ['Cell', r => r.cell],
+      <Table rows={data} empty="No tenants yet. Create one under Operations." cols={[['Tenant', r => <span className="link" onClick={() => pickTenant(r.tenant)}>{r.tenant}</span>], ['Region', r => r.region || '-'], ['Cell', r => r.cell],
         ['Endpoints', r => n(r.endpoints)], ['Active', r => n(r.active)], ['Suspended', r => n(r.suspended)], ['Policy', r => 'v' + r.policy_ver], ['On latest', r => n(r.on_latest)], ['Last seen', r => ago(r.last_seen)],
         ['', r => canWrite && <button onClick={() => remove(r.tenant)}>Delete</button>]]} />
       <Notice note={note} />
@@ -257,33 +268,78 @@ function Cells() {
   </>
 }
 
+function StepList({ steps }) {
+  return <ol className="steps">{steps.map(x => <li key={x.n} style={{ opacity: x.done ? 1 : 0.45 }}><b>{x.done ? '\u2713' : '\u2022'} {x.n}.</b> {x.text} <small className="muted">({x.from}{x.from === x.to ? '' : ' \u2192 ' + x.to})</small></li>)}</ol>
+}
+
+function Enrolment({ canWrite }) {
+  const { data: tenants } = useData('/admin/tenants', 10000)
+  const { data: list, error } = useData('/admin/enrolments', 3000)
+  const [f, setF] = useState({ tenant: '', label: '', group: 'staff' })
+  const [fresh, setFresh] = useState(null)
+  const [open, setOpen] = useState('')
+  const [note, setNote] = useState(null)
+  const go = async (fn, ok) => { try { const r = await fn(); setNote({ text: ok(r) }); return r } catch (e) { setNote({ bad: true, text: e.message }) } }
+  const rows = list?.enrolments || []
+  const cur = rows.find(r => r.pre_id === open) || (fresh && rows.find(r => r.pre_id === fresh.pre_id))
+  return <>
+    {!canWrite && <p className="notice">This account is read-only. Sign in as an administrator to make changes.</p>}
+    <Notice note={note} />
+    <Section title="Pre-register an endpoint" note="The Global control plane picks the cell and asks the tenant's region for an enrolment credential. The endpoint then enrols with that credential.">
+      <div className="form">
+        <label>Tenant<select value={f.tenant} onChange={e => setF({ ...f, tenant: e.target.value })}><option value="">Choose</option>{(tenants || []).map(x => <option key={x.tenant} value={x.tenant}>{x.tenant}{x.region ? ' (' + x.region + ')' : ''}</option>)}</select></label>
+        <label>Label<input value={f.label} onChange={e => setF({ ...f, label: e.target.value })} placeholder="Laptop of Asha" /></label>
+        <label>Group<input value={f.group} onChange={e => setF({ ...f, group: e.target.value })} /></label>
+        <button disabled={!canWrite || !f.tenant} onClick={async () => { const r = await go(() => post('/admin/preregister', f), r => `Pre-registered ${r.pre_id} in ${r.region}, cell ${r.cell_name || r.cell}`); if (r) { setFresh(r); setOpen(r.pre_id) } }}>Pre-register</button>
+      </div>
+      {fresh && <div className="cellcard" style={{ marginTop: 12 }}>
+        <h4>{fresh.pre_id}<span className="tag">{fresh.region}</span><span className="tag">{fresh.cell_name || fresh.cell}</span></h4>
+        <small>Enrolment credential (shown once, give it to the endpoint):</small>
+        <pre style={{ userSelect: 'all', whiteSpace: 'pre-wrap', wordBreak: 'break-all' }}>{fresh.token}</pre>
+        <div className="row-actions"><button disabled={!canWrite} onClick={() => go(() => post('/admin/preregister/' + fresh.pre_id + '/start', { token: fresh.token }), () => 'Started this endpoint on the endpoint VM')}>Start this endpoint now</button></div>
+      </div>}
+    </Section>
+    <Section title="Enrolments" note="Select a row to follow its enrolment steps. Steps 6 to 12 happen together here, because the cell asks for the key set when the endpoint fetches it.">
+      {error && !list ? <p className="notice bad">{missing(error)}</p> : <Table rows={rows} empty="Nothing pre-registered yet" cols={[
+        ['Id', r => <span className="link" onClick={() => setOpen(r.pre_id)}>{r.pre_id}</span>], ['Label', r => r.label || '-'], ['Tenant', r => r.tenant], ['Region', r => r.region], ['Cell', r => r.cell_name || r.cell || '-'],
+        ['State', r => <Badge ok={r.state === 'enrolled'} yes="Enrolled" no={r.state === 'pending' ? 'Waiting' : r.state} />], ['Endpoint', r => r.ep_id || '-'], ['Steps', r => r.steps.filter(x => x.done).length + ' / 16']]} />}
+      {cur && <><h4 style={{ margin: '14px 0 6px' }}>{cur.pre_id} {cur.label ? '(' + cur.label + ')' : ''}</h4><StepList steps={cur.steps} /></>}
+    </Section>
+  </>
+}
+
 function Operations({ canWrite, pickTenant }) {
   const cells = useData('/admin/cells', 8000).data?.cells || []
   const { data: tenants } = useData('/admin/tenants', 10000)
   const fl = useData('/admin/fleets', 5000)
-  const [t, setT] = useState({ name: '', cell: '', endpoints: '' })
+  const [t, setT] = useState({ name: '', region: '', cell: '', endpoints: '' })
+  const regs = useData('/admin/regions', 8000).data
   const [p, setP] = useState({ tenant: '', count: 50, group: 'staff' })
   const [note, setNote] = useState(null)
   const go = async (fn, ok) => { try { const r = await fn(); setNote({ text: ok(r) }) } catch (e) { setNote({ bad: true, text: e.message }) } }
   const list = fl.data?.fleets || []
-  const pick = t.cell || cells[0]?.name || ''
-  const sel = cells.find(c => c.name === pick)
+  const regionIds = (regs?.regions || []).map(r => r.id)
+  const inRegion = cells.filter(c => !t.region || c.region === t.region)
+  const sel = cells.find(c => c.name === t.cell) || [...inRegion].sort((x, y) => y.free - x.free)[0]
+  const pick = sel?.name || ''
+  const maxFree = sel?.free ?? 0
   const baseP = useData('/admin/base-policy?cell=' + pick, 0).data
   const draft = usePolicyDraft(baseP)
   return <>
     {!canWrite && <p className="notice">This account is read-only. Sign in as an administrator to make changes.</p>}
     <Notice note={note} />
-    <Section title="Create a tenant" note="Pick a cell size. The tenant is created there and its endpoints start running for real on the endpoint VM.">
+    <Section title="Create a tenant" note="The Global control plane places the tenant in a region. Pick a region and cell yourself, or leave both automatic.">
       <div className="form">
         <label>Name<input value={t.name} onChange={e => setT({ ...t, name: e.target.value })} placeholder="Tenant name" /></label>
-        <label>Cell<select value={pick} onChange={e => setT({ ...t, cell: e.target.value, endpoints: '' })}>{cells.map(c => <option key={c.name} value={c.name}>{c.name} (up to {n(c.capacity)}, {n(c.free)} free)</option>)}</select></label>
-        <label>Endpoints<input type="number" min="0" max={sel?.free ?? 0} value={t.endpoints === '' ? (sel?.free ?? 0) : t.endpoints} onChange={e => setT({ ...t, endpoints: e.target.value })} /></label>
+        {regionIds.length > 0 && <label>Region<select value={t.region} onChange={e => setT({ ...t, region: e.target.value, cell: '', endpoints: '' })}><option value="">Automatic (least loaded)</option>{regionIds.map(r => <option key={r} value={r}>{r}</option>)}</select></label>}
+        <label>Cell<select value={t.cell} onChange={e => setT({ ...t, cell: e.target.value, endpoints: '' })}><option value="">Automatic (most free room)</option>{inRegion.map(c => <option key={c.name} value={c.name}>{c.name}{c.region ? ' in ' + c.region : ''} (up to {n(c.capacity)}, {n(c.free)} free)</option>)}</select></label>
+        <label>Endpoints<input type="number" min="0" max={maxFree} value={t.endpoints === '' ? maxFree : t.endpoints} onChange={e => setT({ ...t, endpoints: e.target.value })} /></label>
       </div>
       <h4 style={{ margin: '18px 0 6px' }}>Starting policy</h4>
       <p className="muted">This is the base policy. Use it as it is, or change anything below. The tenant can change it later at any time.</p>
       <PolicyEditor draft={draft} />
       <div className="row-actions">
-        <button disabled={!canWrite || !t.name} onClick={() => go(() => post('/admin/tenants', { name: t.name, cell: pick, endpoints: +(t.endpoints === '' ? (sel?.free ?? 0) : t.endpoints), policy: draft.d ? draft.body() : undefined }), r => `Created tenant ${r.tenant} in ${r.cell}, policy v${r.policy}` + (r.endpoints ? `, starting ${r.endpoints} endpoints` : ''))}>Create tenant</button>
+        <button disabled={!canWrite || !t.name} onClick={() => go(() => post('/admin/tenants', { name: t.name, region: t.region, cell: t.cell, endpoints: +(t.endpoints === '' ? maxFree : t.endpoints), policy: draft.d ? draft.body() : undefined }), r => `Created tenant ${r.tenant} in ${r.cell}${r.region ? ' (' + r.region + ')' : ''}, policy v${r.policy}` + (r.endpoints ? `, starting ${r.endpoints} endpoints` : ''))}>Create tenant</button>
       </div>
     </Section>
     <Section title="Provision endpoints" note="Issues enrolment tokens and starts that many simulated endpoints on the endpoint VM.">
@@ -300,7 +356,7 @@ function Operations({ canWrite, pickTenant }) {
         ['State', r => <Badge ok={r.alive} yes="Running" no="Stopped" />], ['Progress', r => r.last || '-'],
         ['', r => canWrite && <button onClick={() => go(() => del('/admin/fleets/' + r.info.id), () => 'Stopped ' + r.info.id)}>Stop</button>]]} />}
     </Section>
-    <Section title="Manage a tenant's endpoints and keys" note="Suspend, resume, revoke or re-issue keys for chosen endpoints from the tenant page."><Table rows={tenants || []} empty="No tenants" cols={[['Tenant', r => r.tenant], ['Cell', r => r.cell], ['Endpoints', r => n(r.endpoints)], ['', r => <button onClick={() => pickTenant(r.tenant)}>Open</button>]]} /></Section>
+    <Section title="Manage a tenant's endpoints and keys" note="Suspend, resume, revoke or re-issue keys for chosen endpoints from the tenant page."><Table rows={tenants || []} empty="No tenants" cols={[['Tenant', r => r.tenant], ['Region', r => r.region || '-'], ['Cell', r => r.cell], ['Endpoints', r => n(r.endpoints)], ['', r => <button onClick={() => pickTenant(r.tenant)}>Open</button>]]} /></Section>
   </>
 }
 
@@ -321,7 +377,7 @@ function AdminAudit() {
 function App() {
   const [who, setWho] = useState(() => { const s = session(); return s?.role === 'admin' || s?.role === 'viewer' || s?.role === 'tenant' ? s : null })
   const admin = who && who.role !== 'tenant'
-  const tabs = admin ? ['overview', 'tenants', 'cells', 'operations', 'audit'] : ['summary', 'endpoints', 'policy', 'activity']
+  const tabs = admin ? ['overview', 'tenants', 'cells', 'enrolment', 'operations', 'audit'] : ['summary', 'endpoints', 'policy', 'activity']
   const [tab, setTab] = useState(tabs[0])
   const [tenant, setTenant] = useState('')
   if (!who) return <Login title="Console" console="dash" onDone={s => { setWho(s); setTab(s.role === 'tenant' ? 'summary' : 'overview') }} />
@@ -333,6 +389,7 @@ function App() {
   else if (cur === 'overview') body = <Overview />
   else if (cur === 'tenants') body = tenant ? <TenantDetail tenant={tenant} canWrite={canWrite} back={() => setTenant('')} /> : <Tenants pickTenant={setTenant} canWrite={canWrite} />
   else if (cur === 'cells') body = <Cells />
+  else if (cur === 'enrolment') body = <Enrolment canWrite={canWrite} />
   else if (cur === 'operations') body = <Operations canWrite={canWrite} pickTenant={pick} />
   else body = <AdminAudit />
   const product = who.role === 'tenant' ? who.tenant : who.role === 'viewer' ? 'Admin console (read-only)' : 'Admin console'

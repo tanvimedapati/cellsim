@@ -1,13 +1,17 @@
 port = 19800
 tls_dir = "/home/ubuntu/cell-sim-run/global/tls"
 state_file = "/home/ubuntu/cell-sim-run/global/state.json"
+credential_ttl_s = 14400
+region_wait_s = 10
 
 [[regions]]
 id = "region-a"
 rcp = "127.0.0.1:19804"
 eki = "127.0.0.1:19805"
+tls_dir = "/home/ubuntu/cell-sim-run/global/regions/region-a/tls"
 
 [[regions]]
 id = "region-b"
 rcp = "127.0.0.1:19814"
 eki = "127.0.0.1:19815"
+tls_dir = "/home/ubuntu/cell-sim-run/global/regions/region-b/tls"

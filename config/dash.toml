@@ -13,6 +13,11 @@ default_range_s = 21600
 event_bucket_s = 30
 token_ttl_s = 14400
 
+[dash.global]
+addr = "127.0.0.1:19800"
+tls_dir = "/home/ubuntu/cell-sim-run/global/tls"
+wait_s = 10
+
 [[cell]]
 name = "Large"
 id = "veltris"
