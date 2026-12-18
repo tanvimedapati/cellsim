@@ -8,6 +8,21 @@ pub const TOKEN_BYTES: usize = 16;
 pub struct Enrol {
     pub tenant: String,
     pub group: String,
+    pub label: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Standing {
+    Pending,
+    Used,
+    Expired,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct Seen {
+    pub enrol: Enrol,
+    pub expires_at_s: u64,
+    pub standing: Standing,
 }
 
 struct Entry {
@@ -50,6 +65,7 @@ impl TokenStore {
                     enrol: Enrol {
                         tenant: tenant.to_string(),
                         group: group.to_string(),
+                        label: None,
                     },
                     expires_at_s: now_s + ttl_s,
                     used: false,
@@ -58,6 +74,58 @@ impl TokenStore {
             out.push(token);
         }
         Ok(out)
+    }
+
+    pub fn make_labelled(
+        &self,
+        tenant: &str,
+        group: &str,
+        label: &str,
+        ttl_s: u64,
+        now_s: u64,
+    ) -> Result<Option<String>, getrandom::Error> {
+        let mut map = self.lock();
+        if map
+            .values()
+            .any(|e| e.enrol.label.as_deref() == Some(label))
+        {
+            return Ok(None);
+        }
+        let mut raw = [0u8; TOKEN_BYTES];
+        getrandom::getrandom(&mut raw)?;
+        let token = hex::encode(raw);
+        map.insert(
+            token.clone(),
+            Entry {
+                enrol: Enrol {
+                    tenant: tenant.to_string(),
+                    group: group.to_string(),
+                    label: Some(label.to_string()),
+                },
+                expires_at_s: now_s + ttl_s,
+                used: false,
+            },
+        );
+        Ok(Some(token))
+    }
+
+    pub fn by_label(&self, label: &str, now_s: u64) -> Option<Seen> {
+        let map = self.lock();
+        let e = map
+            .values()
+            .find(|e| e.enrol.label.as_deref() == Some(label))?;
+        let standing = if e.used {
+            Standing::Used
+        } else if now_s >= e.expires_at_s {
+            Standing::Expired
+        } else {
+            Standing::Pending
+        };
+        Some(Seen {
+            enrol: e.enrol.clone(),
+            expires_at_s: e.expires_at_s,
+            standing,
+        })
     }
 
     pub fn check(&self, token: &str, now_s: u64) -> Result<(), ErrorCode> {
@@ -193,5 +261,39 @@ mod tests {
             .filter(|ok| *ok)
             .count();
         assert_eq!(wins, 1);
+    }
+
+    #[test]
+    fn labelled() {
+        let s = TokenStore::new();
+        let t = s
+            .make_labelled("T1", "g", "pre-1", TTL, NOW)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            s.by_label("pre-1", NOW).unwrap().standing,
+            Standing::Pending
+        );
+        assert_eq!(
+            s.by_label("pre-1", NOW + TTL).unwrap().standing,
+            Standing::Expired
+        );
+        let who = s.take(&t, NOW).unwrap();
+        assert_eq!(who.label.as_deref(), Some("pre-1"));
+        assert_eq!(s.by_label("pre-1", NOW).unwrap().standing, Standing::Used);
+        assert!(s.by_label("nope", NOW).is_none());
+    }
+
+    #[test]
+    fn label_once() {
+        let s = TokenStore::new();
+        assert!(s
+            .make_labelled("T1", "g", "pre-1", TTL, NOW)
+            .unwrap()
+            .is_some());
+        assert!(s
+            .make_labelled("T1", "g", "pre-1", TTL, NOW)
+            .unwrap()
+            .is_none());
     }
 }

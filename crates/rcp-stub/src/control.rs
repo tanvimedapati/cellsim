@@ -18,6 +18,12 @@ pub enum ControlError {
     NoCell,
     #[error("bad control address")]
     Address,
+    #[error("no such cell in this region")]
+    UnknownCell,
+    #[error("bad tenant name")]
+    BadName,
+    #[error("could not save the assignments: {0}")]
+    Store(String),
 }
 
 pub trait Control: Send + Sync {
@@ -39,6 +45,22 @@ pub trait Control: Send + Sync {
     }
 
     fn cells(&self) -> Vec<CellInfo> {
+        Vec::new()
+    }
+
+    fn known(&self, _tenant: &str) -> bool {
+        true
+    }
+
+    fn assign(&self, _tenant: &str, _cell: &str) -> Result<(), ControlError> {
+        Ok(())
+    }
+
+    fn unassign(&self, _tenant: &str) -> Result<bool, ControlError> {
+        Ok(false)
+    }
+
+    fn assigned(&self) -> Vec<(String, String)> {
         Vec::new()
     }
 }

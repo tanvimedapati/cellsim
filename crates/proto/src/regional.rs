@@ -12,10 +12,64 @@ pub const CONTROL_CHANNEL: &str = "ctl";
 pub const GW_CERTS: &str = "/gw/v1/certs";
 pub const RCP_CERTS_SIGN: &str = "/rcp/v1/certs/sign";
 pub const RCP_CELLS: &str = "/rcp/v1/cells";
+pub const RCP_TENANTS: &str = "/rcp/v1/tenants";
+pub const RCP_CREDENTIALS: &str = "/rcp/v1/credentials";
+pub const RCP_ENROLMENTS: &str = "/rcp/v1/enrolments";
 
 use crate::ep::Device;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CredentialReq {
+    pub tenant: String,
+    pub group: String,
+    pub ttl_s: u64,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct CredentialReply {
+    pub token: String,
+    pub expires_at_s: u64,
+    pub cell: Option<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EnrolmentState {
+    Pending,
+    Enrolled,
+    Expired,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct EnrolmentView {
+    pub label: String,
+    pub state: EnrolmentState,
+    pub tenant: String,
+    pub group: String,
+    pub expires_at_s: Option<u64>,
+    pub ep_id: Option<String>,
+    pub cell: Option<String>,
+    pub serial: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TenantAssign {
+    pub cell: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TenantRow {
+    pub tenant: String,
+    pub cell: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct TenantList {
+    pub tenants: Vec<TenantRow>,
+}
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct RegisterReq {

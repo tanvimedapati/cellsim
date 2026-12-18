@@ -16,7 +16,7 @@ const TOKENS_PATH: &str = "/rcp/v1/tokens";
 const POLICY_PATH: &str = "/rcp/v1/policy";
 const ENDPOINTS_PATH: &str = "/rcp/v1/endpoints";
 const USAGE: &str =
-    "usage:\n  ctl certs <config>\n  ctl token <config> <tenant> <group> <count> <ttl_s>\n  ctl policy <config> <tenant> <auth_interval_s>\n  ctl suspend|resume <config> <ep_id>...\n  ctl run <config> steady|register|all <out_dir>\n  ctl cell <config> <out_dir> serve|steady|register|all\n  ctl region <config> <out_dir> serve";
+    "usage:\n  ctl certs <config>\n  ctl token <config> <tenant> <group> <count> <ttl_s>\n  ctl policy <config> <tenant> <auth_interval_s>\n  ctl assign <config> <tenant>...\n  ctl suspend|resume <config> <ep_id>...\n  ctl run <config> steady|register|all <out_dir>\n  ctl cell <config> <out_dir> serve|steady|register|all\n  ctl region <config> <out_dir> serve";
 
 type Fail = Box<dyn std::error::Error>;
 
@@ -56,6 +56,18 @@ async fn tokens(cfg: &Settings, rest: &[String]) -> Result<(), Fail> {
         .map_err(|f| format!("{:?}", f.into_reply()))?;
     for t in reply.tokens {
         println!("{t}");
+    }
+    Ok(())
+}
+
+async fn assign(cfg: &Settings, rest: &[String]) -> Result<(), Fail> {
+    if rest.is_empty() {
+        return Err(USAGE.into());
+    }
+    let admin = scenarios::admin::Admin::connect(cfg)?;
+    for tenant in rest {
+        admin.assign(tenant).await?;
+        println!("{tenant} assigned to {}", cfg.run.cell_id);
     }
     Ok(())
 }
@@ -238,6 +250,7 @@ async fn main() -> Result<(), Fail> {
             Ok(())
         }
         "token" => tokens(&cfg, &args[2..]).await,
+        "assign" => assign(&cfg, &args[2..]).await,
         "policy" => policy(&cfg, &args[2..]).await,
         "run" => run(&cfg, &args[2..]).await,
         "cell" => cell(cfg, Path::new(config), &args[2..]).await,

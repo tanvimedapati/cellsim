@@ -1,19 +1,20 @@
-use crate::control::Control;
+use crate::control::{Control, ControlError};
 use crate::peers::Peers;
 use crate::policy::PolicyAuthor;
 use crate::registrar::{RegError, Registrar};
 use axum::extract::{Path, Query, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{get, post, put};
 use axum::{Json, Router};
 use proto::admin::{EndpointStatus, EndpointView, PolicyChange, TokenReply, TokenReq};
 use proto::ep::RegisterReply;
 use proto::error::{ErrorCode, ErrorReply};
 use proto::policy::SignedBundle;
 use proto::regional::{
-    CellInfo, CellList, CertReply, CertReq, ControlKind, PeerInfo, PeerReq, RegisterReq, RCP_CELLS,
-    RCP_PEERS,
+    CellInfo, CellList, CertReply, CertReq, ControlKind, CredentialReply, CredentialReq,
+    EnrolmentView, PeerInfo, PeerReq, RegisterReq, TenantAssign, TenantList, TenantRow, RCP_CELLS,
+    RCP_CREDENTIALS, RCP_ENROLMENTS, RCP_PEERS, RCP_TENANTS,
 };
 use serde::Deserialize;
 use std::sync::Arc;
@@ -32,7 +33,10 @@ pub fn status_of(code: ErrorCode) -> StatusCode {
         ErrorCode::TokenInvalid => StatusCode::UNAUTHORIZED,
         ErrorCode::TokenUsed => StatusCode::CONFLICT,
         ErrorCode::TokenExpired => StatusCode::GONE,
-        ErrorCode::UnknownEndpoint | ErrorCode::UnknownCell => StatusCode::NOT_FOUND,
+        ErrorCode::LabelInUse => StatusCode::CONFLICT,
+        ErrorCode::UnknownEndpoint | ErrorCode::UnknownCell | ErrorCode::UnknownTenant => {
+            StatusCode::NOT_FOUND
+        }
         ErrorCode::UpstreamUnavailable => StatusCode::SERVICE_UNAVAILABLE,
         _ => StatusCode::BAD_REQUEST,
     }
@@ -61,6 +65,13 @@ pub fn router<C: Control + 'static>(app: Arc<App<C>>) -> Router {
         .route("/rcp/v1/register", post(register::<C>))
         .route(RCP_PEERS, post(peer::<C>))
         .route(RCP_CELLS, post(join::<C>).get(cells::<C>))
+        .route(RCP_TENANTS, get(tenants::<C>))
+        .route(RCP_CREDENTIALS, post(credential::<C>))
+        .route(&format!("{RCP_ENROLMENTS}/{{label}}"), get(enrolment::<C>))
+        .route(
+            "/rcp/v1/tenants/{tenant}",
+            put(assign::<C>).delete(unassign::<C>),
+        )
         .route("/rcp/v1/certs/sign", post(certs::<C>))
         .route("/rcp/v1/policy/{tenant}", get(bundle::<C>).put(change::<C>))
         .route("/rcp/v1/endpoints/{ep}/suspend", post(suspend::<C>))
@@ -74,6 +85,9 @@ async fn tokens<C: Control + 'static>(
     State(a): State<Arc<App<C>>>,
     Json(q): Json<TokenReq>,
 ) -> Result<Json<TokenReply>, Failure> {
+    if !a.reg.known(&q.tenant) {
+        return Err(unknown_tenant(&q.tenant));
+    }
     let made = a
         .reg
         .tokens()
@@ -90,6 +104,74 @@ async fn join<C: Control + 'static>(
         .join(&q)
         .map_err(|e| Failure(ErrorCode::UnknownCell, e.to_string()))?;
     Ok(Json(q))
+}
+
+async fn credential<C: Control + 'static>(
+    State(a): State<Arc<App<C>>>,
+    Json(q): Json<CredentialReq>,
+) -> Result<Json<CredentialReply>, Failure> {
+    if !a.reg.known(&q.tenant) {
+        return Err(unknown_tenant(&q.tenant));
+    }
+    Ok(Json(a.reg.credential(&q, (a.clock)())?))
+}
+
+async fn enrolment<C: Control + 'static>(
+    State(a): State<Arc<App<C>>>,
+    Path(label): Path<String>,
+) -> Result<Json<EnrolmentView>, Failure> {
+    a.reg
+        .enrolment(&label, (a.clock)())
+        .map(Json)
+        .ok_or_else(|| Failure(ErrorCode::UnknownEndpoint, format!("no enrolment {label}")))
+}
+
+fn unknown_tenant(tenant: &str) -> Failure {
+    Failure(
+        ErrorCode::UnknownTenant,
+        format!("{tenant} is not assigned to this region"),
+    )
+}
+
+async fn tenants<C: Control + 'static>(State(a): State<Arc<App<C>>>) -> Json<TenantList> {
+    Json(TenantList {
+        tenants: a
+            .reg
+            .assigned()
+            .into_iter()
+            .map(|(tenant, cell)| TenantRow { tenant, cell })
+            .collect(),
+    })
+}
+
+fn assign_failure(e: ControlError) -> Failure {
+    match e {
+        ControlError::UnknownCell => Failure(ErrorCode::UnknownCell, e.to_string()),
+        ControlError::BadName => Failure(ErrorCode::CsrMismatch, e.to_string()),
+        other => Failure(ErrorCode::UpstreamUnavailable, other.to_string()),
+    }
+}
+
+async fn assign<C: Control + 'static>(
+    State(a): State<Arc<App<C>>>,
+    Path(tenant): Path<String>,
+    Json(q): Json<TenantAssign>,
+) -> Result<Json<TenantRow>, Failure> {
+    a.reg.assign(&tenant, &q.cell).map_err(assign_failure)?;
+    Ok(Json(TenantRow {
+        tenant,
+        cell: q.cell,
+    }))
+}
+
+async fn unassign<C: Control + 'static>(
+    State(a): State<Arc<App<C>>>,
+    Path(tenant): Path<String>,
+) -> Result<StatusCode, Failure> {
+    match a.reg.unassign(&tenant).map_err(assign_failure)? {
+        true => Ok(StatusCode::NO_CONTENT),
+        false => Err(unknown_tenant(&tenant)),
+    }
 }
 
 async fn cells<C: Control + 'static>(State(a): State<Arc<App<C>>>) -> Json<CellList> {
@@ -143,6 +225,9 @@ async fn change<C: Control + 'static>(
     Path(tenant): Path<String>,
     Json(c): Json<PolicyChange>,
 ) -> Result<Json<SignedBundle>, Failure> {
+    if !a.reg.known(&tenant) {
+        return Err(unknown_tenant(&tenant));
+    }
     let signed = a.author.change(&tenant, c, (a.clock)());
     a.reg.policy_changed(&tenant, signed.ver)?;
     Ok(Json(signed))
@@ -347,6 +432,116 @@ mod tests {
             (s, v["code"].as_str()),
             (StatusCode::NOT_FOUND, Some("unknown_cell"))
         );
+    }
+
+    fn strict_region(name: &str) -> (Router, std::path::PathBuf) {
+        let dir = std::env::temp_dir().join(format!("rcp-api-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let connect: crate::cells::Connect = Box::new(|_| Ok(Box::new(NullControl)));
+        let router = crate::cells::CellRouter::strict(connect, &dir).unwrap();
+        (app_with(router), dir)
+    }
+
+    #[tokio::test]
+    async fn tenant_must_be_assigned() {
+        let (a, dir) = strict_region("assigned");
+        post_json(&a, RCP_CELLS, cell_body(CELL, "T1")).await;
+        let q = TokenReq {
+            tenant: "T1".into(),
+            group: "g".into(),
+            count: 1,
+            ttl_s: TTL,
+        };
+        let want = serde_json::to_vec(&q).unwrap();
+        let (s, v) = post_json(&a, "/rcp/v1/tokens", want.clone()).await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (StatusCode::NOT_FOUND, Some("unknown_tenant"))
+        );
+        let (s, _) = send(
+            &a,
+            "PUT",
+            "/rcp/v1/tenants/T1",
+            &format!("{{\"cell\":\"{CELL}\"}}"),
+        )
+        .await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, _) = post_json(&a, "/rcp/v1/tokens", want).await;
+        assert_eq!(s, StatusCode::OK);
+        let (s, v) = send(&a, "GET", RCP_TENANTS, "").await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["tenants"][0]["tenant"], "T1");
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn credential_flow() {
+        let (a, dir) = strict_region("credential");
+        post_json(&a, RCP_CELLS, cell_body(CELL, "T1")).await;
+        send(
+            &a,
+            "PUT",
+            "/rcp/v1/tenants/T1",
+            &format!("{{\"cell\":\"{CELL}\"}}"),
+        )
+        .await;
+        let want = r#"{"tenant":"T1","group":"g","ttl_s":60,"label":"pre-1"}"#;
+        let (s, v) = post_json(&a, RCP_CREDENTIALS, want.as_bytes().to_vec()).await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(v["cell"], CELL);
+        let token = v["token"].as_str().unwrap().to_string();
+        let (s, v) = send(&a, "GET", "/rcp/v1/enrolments/pre-1", "").await;
+        assert_eq!((s, v["state"].as_str()), (StatusCode::OK, Some("pending")));
+        let (s, v) = post_json(&a, RCP_CREDENTIALS, want.as_bytes().to_vec()).await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (StatusCode::CONFLICT, Some("label_in_use"))
+        );
+        let (s, _) = post_json(&a, "/rcp/v1/register", body(&token, &csr())).await;
+        assert_eq!(s, StatusCode::OK);
+        let (_, v) = send(&a, "GET", "/rcp/v1/enrolments/pre-1", "").await;
+        assert_eq!(v["state"], "enrolled");
+        assert_eq!(v["ep_id"], "ep-0001");
+        assert_eq!(v["cell"], CELL);
+        let (s, _) = send(&a, "GET", "/rcp/v1/enrolments/none", "").await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn credential_needs_tenant() {
+        let (a, dir) = strict_region("credential-tenant");
+        let want = r#"{"tenant":"T1","group":"g","ttl_s":60,"label":"pre-1"}"#;
+        let (s, v) = post_json(&a, RCP_CREDENTIALS, want.as_bytes().to_vec()).await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (StatusCode::NOT_FOUND, Some("unknown_tenant"))
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn policy_needs_assignment() {
+        let (a, dir) = strict_region("policy");
+        let (s, v) = send(&a, "PUT", "/rcp/v1/policy/T1", "{}").await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (StatusCode::NOT_FOUND, Some("unknown_tenant"))
+        );
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[tokio::test]
+    async fn assign_refusals() {
+        let (a, dir) = strict_region("refuse");
+        let (s, v) = send(&a, "PUT", "/rcp/v1/tenants/T1", "{\"cell\":\"nope\"}").await;
+        assert_eq!(
+            (s, v["code"].as_str()),
+            (StatusCode::NOT_FOUND, Some("unknown_cell"))
+        );
+        let (s, _) = send(&a, "DELETE", "/rcp/v1/tenants/T1", "").await;
+        assert_eq!(s, StatusCode::NOT_FOUND);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[tokio::test]

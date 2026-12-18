@@ -2,11 +2,14 @@
 //author : tanvi medapati
 use crate::ca::{CaError, TestCa};
 use crate::control::{Control, ControlError};
-use crate::tokens::TokenStore;
+use crate::tokens::{Standing, TokenStore};
 use proto::admin::EndpointStatus;
 use proto::ep::RegisterReply;
 use proto::error::ErrorCode;
-use proto::regional::{CellInfo, CertReply, CertReq, ControlKind, RegisterReq};
+use proto::regional::{
+    CellInfo, CertReply, CertReq, ControlKind, CredentialReply, CredentialReq, EnrolmentState,
+    EnrolmentView, RegisterReq,
+};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
@@ -27,6 +30,8 @@ pub enum RegError {
     Suspended,
     #[error("cell is not registered for this tenant")]
     UnknownCell,
+    #[error("that label already has a credential")]
+    LabelInUse,
 }
 
 impl RegError {
@@ -36,6 +41,7 @@ impl RegError {
             RegError::Unknown => ErrorCode::UnknownEndpoint,
             RegError::Suspended => ErrorCode::Suspended,
             RegError::UnknownCell => ErrorCode::UnknownCell,
+            RegError::LabelInUse => ErrorCode::LabelInUse,
             RegError::Ca(CaError::Cert(_)) => ErrorCode::CsrMismatch,
             RegError::Ca(_) | RegError::Cell(_) => ErrorCode::UpstreamUnavailable,
         }
@@ -49,6 +55,7 @@ pub struct Endpoint {
     pub cell: String,
     pub serial: String,
     pub status: EndpointStatus,
+    pub label: Option<String>,
 }
 
 pub struct Registrar<C> {
@@ -78,6 +85,76 @@ impl<C: Control> Registrar<C> {
 
     pub fn cells(&self) -> Vec<CellInfo> {
         self.control.cells()
+    }
+
+    pub fn known(&self, tenant: &str) -> bool {
+        self.control.known(tenant)
+    }
+
+    pub fn assign(&self, tenant: &str, cell: &str) -> Result<(), ControlError> {
+        self.control.assign(tenant, cell)
+    }
+
+    pub fn unassign(&self, tenant: &str) -> Result<bool, ControlError> {
+        self.control.unassign(tenant)
+    }
+
+    pub fn assigned(&self) -> Vec<(String, String)> {
+        self.control.assigned()
+    }
+
+    pub fn credential(&self, req: &CredentialReq, now_s: u64) -> Result<CredentialReply, RegError> {
+        let token = self
+            .tokens
+            .make_labelled(&req.tenant, &req.group, &req.label, req.ttl_s, now_s)
+            .map_err(|e| RegError::Ca(CaError::Random(e)))?
+            .ok_or(RegError::LabelInUse)?;
+        let cell = self
+            .control
+            .assigned()
+            .into_iter()
+            .find(|(t, _)| *t == req.tenant)
+            .map(|(_, c)| c);
+        Ok(CredentialReply {
+            token,
+            expires_at_s: now_s + req.ttl_s,
+            cell,
+        })
+    }
+
+    pub fn enrolment(&self, label: &str, now_s: u64) -> Option<EnrolmentView> {
+        if let Some((ep_id, ep)) = self
+            .lock()
+            .iter()
+            .find(|(_, e)| e.label.as_deref() == Some(label))
+        {
+            return Some(EnrolmentView {
+                label: label.to_string(),
+                state: EnrolmentState::Enrolled,
+                tenant: ep.tenant.clone(),
+                group: ep.group.clone(),
+                expires_at_s: None,
+                ep_id: Some(ep_id.clone()),
+                cell: Some(ep.cell.clone()),
+                serial: Some(ep.serial.clone()),
+            });
+        }
+        let seen = self.tokens.by_label(label, now_s)?;
+        let state = match seen.standing {
+            Standing::Pending => EnrolmentState::Pending,
+            Standing::Used => EnrolmentState::Enrolled,
+            Standing::Expired => EnrolmentState::Expired,
+        };
+        Some(EnrolmentView {
+            label: label.to_string(),
+            state,
+            tenant: seen.enrol.tenant,
+            group: seen.enrol.group,
+            expires_at_s: Some(seen.expires_at_s),
+            ep_id: None,
+            cell: None,
+            serial: None,
+        })
     }
 
     pub fn tokens(&self) -> &TokenStore {
@@ -167,6 +244,7 @@ impl<C: Control> Registrar<C> {
                 cell: req.cell.clone(),
                 serial: issued.serial,
                 status: EndpointStatus::Active,
+                label: enrol.label,
             },
         );
         let sent = self.control.send(

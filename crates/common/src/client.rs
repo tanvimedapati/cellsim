@@ -97,6 +97,10 @@ impl HttpClient {
         self.request(Method::PUT, path, body).await
     }
 
+    pub async fn delete(&self, path: &str) -> Result<Raw, ClientError> {
+        self.request(Method::DELETE, path, Vec::new()).await
+    }
+
     pub async fn get(&self, path: &str) -> Result<Raw, ClientError> {
         self.request(Method::GET, path, Vec::new()).await
     }

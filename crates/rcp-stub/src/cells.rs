@@ -1,7 +1,12 @@
 use crate::control::{Control, ControlError};
 use proto::regional::{CellInfo, ControlKind};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+
+pub const TENANTS_FILE: &str = "tenants.json";
+const TENANT_MAX: usize = 63;
+const SAVE_SUFFIX: &str = "tmp";
 
 pub type Connect = Box<dyn Fn(&str) -> Result<Box<dyn Control>, ControlError> + Send + Sync>;
 
@@ -10,9 +15,23 @@ struct Member {
     link: Box<dyn Control>,
 }
 
+struct Strict {
+    file: PathBuf,
+    tenants: Mutex<BTreeMap<String, String>>,
+}
+
 pub struct CellRouter {
     connect: Connect,
     members: Mutex<HashMap<String, Member>>,
+    strict: Option<Strict>,
+}
+
+fn valid_name(name: &str) -> bool {
+    !name.is_empty()
+        && name.len() <= TENANT_MAX
+        && name
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
 }
 
 impl CellRouter {
@@ -20,7 +39,47 @@ impl CellRouter {
         Self {
             connect,
             members: Mutex::new(HashMap::new()),
+            strict: None,
         }
+    }
+
+    pub fn strict(connect: Connect, dir: &Path) -> Result<Self, ControlError> {
+        let file = dir.join(TENANTS_FILE);
+        let tenants = match std::fs::read_to_string(&file) {
+            Ok(text) => {
+                serde_json::from_str(&text).map_err(|e| ControlError::Store(e.to_string()))?
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => BTreeMap::new(),
+            Err(e) => return Err(ControlError::Store(e.to_string())),
+        };
+        Ok(Self {
+            connect,
+            members: Mutex::new(HashMap::new()),
+            strict: Some(Strict {
+                file,
+                tenants: Mutex::new(tenants),
+            }),
+        })
+    }
+
+    fn routes(&self, info: &CellInfo, tenant: &str) -> bool {
+        match &self.strict {
+            None => info.serves(tenant),
+            Some(s) => s
+                .tenants
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(tenant)
+                .is_some_and(|c| *c == info.cell),
+        }
+    }
+
+    fn save(strict: &Strict, map: &BTreeMap<String, String>) -> Result<(), ControlError> {
+        let text =
+            serde_json::to_vec_pretty(map).map_err(|e| ControlError::Store(e.to_string()))?;
+        let tmp = strict.file.with_extension(SAVE_SUFFIX);
+        std::fs::write(&tmp, text).map_err(|e| ControlError::Store(e.to_string()))?;
+        std::fs::rename(&tmp, &strict.file).map_err(|e| ControlError::Store(e.to_string()))
     }
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Member>> {
@@ -40,7 +99,7 @@ impl Control for CellRouter {
         let all = self.lock();
         let mut targets: Vec<&Member> = all
             .values()
-            .filter(|m| m.info.serves(tenant) && cell.is_none_or(|c| m.info.cell == c))
+            .filter(|m| self.routes(&m.info, tenant) && cell.is_none_or(|c| m.info.cell == c))
             .collect();
         targets.sort_by(|a, b| a.info.cell.cmp(&b.info.cell));
         if targets.is_empty() {
@@ -57,7 +116,9 @@ impl Control for CellRouter {
     }
 
     fn serves(&self, tenant: &str, cell: &str) -> bool {
-        self.lock().get(cell).is_some_and(|m| m.info.serves(tenant))
+        self.lock()
+            .get(cell)
+            .is_some_and(|m| self.routes(&m.info, tenant))
     }
 
     fn join(&self, info: &CellInfo) -> Result<(), ControlError> {
@@ -80,6 +141,58 @@ impl Control for CellRouter {
         let mut v: Vec<CellInfo> = self.lock().values().map(|m| m.info.clone()).collect();
         v.sort_by(|a, b| a.cell.cmp(&b.cell));
         v
+    }
+
+    fn known(&self, tenant: &str) -> bool {
+        self.strict.as_ref().is_none_or(|s| {
+            s.tenants
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .contains_key(tenant)
+        })
+    }
+
+    fn assign(&self, tenant: &str, cell: &str) -> Result<(), ControlError> {
+        if !valid_name(tenant) {
+            return Err(ControlError::BadName);
+        }
+        if !self.lock().contains_key(cell) {
+            return Err(ControlError::UnknownCell);
+        }
+        let Some(s) = &self.strict else {
+            return Ok(());
+        };
+        let mut map = s.tenants.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = map.clone();
+        next.insert(tenant.to_string(), cell.to_string());
+        Self::save(s, &next)?;
+        *map = next;
+        Ok(())
+    }
+
+    fn unassign(&self, tenant: &str) -> Result<bool, ControlError> {
+        let Some(s) = &self.strict else {
+            return Ok(false);
+        };
+        let mut map = s.tenants.lock().unwrap_or_else(|e| e.into_inner());
+        let mut next = map.clone();
+        let had = next.remove(tenant).is_some();
+        if had {
+            Self::save(s, &next)?;
+            *map = next;
+        }
+        Ok(had)
+    }
+
+    fn assigned(&self) -> Vec<(String, String)> {
+        self.strict.as_ref().map_or_else(Vec::new, |s| {
+            s.tenants
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .iter()
+                .map(|(t, c)| (t.clone(), c.clone()))
+                .collect()
+        })
     }
 }
 
@@ -270,5 +383,81 @@ mod tests {
         let (r, _) = two();
         let names: Vec<String> = r.cells().into_iter().map(|c| c.cell).collect();
         assert_eq!(names, vec!["c1", "c2", "c3"]);
+    }
+
+    fn strict_router(dir: &Path) -> (CellRouter, Log) {
+        let log = Log::default();
+        let tap = log.clone();
+        let connect: Connect = Box::new(move |at| {
+            Ok(Box::new(Tap {
+                at: at.to_string(),
+                log: tap.clone(),
+                down: false,
+            }))
+        });
+        (CellRouter::strict(connect, dir).unwrap(), log)
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("rcp-cells-{}-{name}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn strict_ignores_claims() {
+        let dir = scratch("claims");
+        let (r, _) = strict_router(&dir);
+        r.join(&info("c1", "T1", "a1")).unwrap();
+        assert!(!r.serves("T1", "c1"));
+        assert!(!r.known("T1"));
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn strict_routes_assigned() {
+        let dir = scratch("routes");
+        let (r, log) = strict_router(&dir);
+        r.join(&any("c1", "a1")).unwrap();
+        r.join(&any("c2", "a2")).unwrap();
+        r.assign("T1", "c2").unwrap();
+        assert!(r.known("T1") && r.serves("T1", "c2") && !r.serves("T1", "c1"));
+        r.send(ControlKind::PolicyChanged, "T1", None, None, Some(2))
+            .unwrap();
+        let at: Vec<String> = log.lock().unwrap().iter().map(|g| g.0.clone()).collect();
+        assert_eq!(at, vec!["a2"]);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn strict_unknown_cell_and_name() {
+        let dir = scratch("refuse");
+        let (r, _) = strict_router(&dir);
+        r.join(&any("c1", "a1")).unwrap();
+        assert!(matches!(
+            r.assign("T1", "c9"),
+            Err(ControlError::UnknownCell)
+        ));
+        assert!(matches!(
+            r.assign("bad name", "c1"),
+            Err(ControlError::BadName)
+        ));
+        assert!(matches!(r.assign("", "c1"), Err(ControlError::BadName)));
+        assert!(r.assigned().is_empty());
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn strict_kept() {
+        let dir = scratch("kept");
+        let (r, _) = strict_router(&dir);
+        r.join(&any("c1", "a1")).unwrap();
+        r.assign("T1", "c1").unwrap();
+        r.assign("T2", "c1").unwrap();
+        assert!(r.unassign("T2").unwrap());
+        assert!(!r.unassign("T2").unwrap());
+        let (again, _) = strict_router(&dir);
+        assert_eq!(again.assigned(), vec![("T1".to_string(), "c1".to_string())]);
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }

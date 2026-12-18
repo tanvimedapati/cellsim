@@ -97,3 +97,7 @@ group = "finance"
 cell_id = "cell-westagile-peer"
 endpoints = 100
 tenant = "westagile"
+
+[region]
+config = "/home/ubuntu/cell-sim/config/regions/region-b.toml"
+rejoin_s = 10

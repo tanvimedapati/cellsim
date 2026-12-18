@@ -45,7 +45,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cfg = Settings::load(Path::new(&path))?;
     let dir = Path::new(&cfg.tls.dir);
     let tls = acceptor(dir, CA_CERT, REGIONAL_CERT, REGIONAL_KEY, true)?;
-    let ca = TestCa::new(CA_NAME, cfg.cert.life_s)?;
+    let ca = TestCa::load_or_create(dir, CA_NAME, cfg.cert.life_s)?;
     std::fs::write(dir.join(CLIENTS_CA), ca.ca_pem())?;
     metrics::install(SocketAddr::from((BIND_IP, cfg.ports.metrics_rcp)))?;
     let seed = sign::load_or_create(&dir.join(POLICY_SEED))?;
@@ -61,7 +61,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let sender = ControlSender::start(client, CONTROL_RETRY, clock() * MS_PER_S);
         Ok(Box::new(sender) as Box<dyn Control>)
     });
-    let cells = CellRouter::new(connect);
+    let cells = if cfg.run.region_id.is_some() {
+        CellRouter::strict(connect, Path::new(&cfg.run.data_dir))?
+    } else {
+        CellRouter::new(connect)
+    };
     let own = cfg.run.region_id.is_none().then(|| CellInfo {
         cell: cfg.run.cell_id.clone(),
         tenants: Vec::new(),

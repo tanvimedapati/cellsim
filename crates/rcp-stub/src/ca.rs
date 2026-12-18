@@ -3,7 +3,14 @@ use rcgen::{
     DistinguishedName, DnType, ExtendedKeyUsagePurpose, IsCa, KeyPair, KeyUsagePurpose,
     SerialNumber,
 };
+use std::io::Write;
+use std::os::unix::fs::OpenOptionsExt;
+use std::path::Path;
 use time::OffsetDateTime;
+
+pub const CA_PEM_FILE: &str = "endpoints-ca.pem";
+pub const CA_KEY_FILE: &str = "endpoints-ca.key";
+const KEY_MODE: u32 = 0o600;
 
 pub const SERIAL_BYTES: usize = 16;
 
@@ -15,6 +22,8 @@ pub enum CaError {
     Random(#[from] getrandom::Error),
     #[error("time out of range")]
     Time,
+    #[error("ca files: {0}")]
+    Io(#[from] std::io::Error),
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -27,6 +36,7 @@ pub struct Issued {
 pub struct TestCa {
     cert: Certificate,
     key: KeyPair,
+    pem: String,
     life_s: u64,
 }
 
@@ -38,11 +48,42 @@ impl TestCa {
         p.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
         p.key_usages = vec![KeyUsagePurpose::KeyCertSign, KeyUsagePurpose::CrlSign];
         let cert = p.self_signed(&key)?;
-        Ok(Self { cert, key, life_s })
+        let pem = cert.pem();
+        Ok(Self {
+            cert,
+            key,
+            pem,
+            life_s,
+        })
+    }
+
+    pub fn load_or_create(dir: &Path, name: &str, life_s: u64) -> Result<Self, CaError> {
+        let (cert_path, key_path) = (dir.join(CA_PEM_FILE), dir.join(CA_KEY_FILE));
+        if cert_path.exists() && key_path.exists() {
+            let pem = std::fs::read_to_string(&cert_path)?;
+            let key = KeyPair::from_pem(&std::fs::read_to_string(&key_path)?)?;
+            let cert = CertificateParams::from_ca_cert_pem(&pem)?.self_signed(&key)?;
+            return Ok(Self {
+                cert,
+                key,
+                pem,
+                life_s,
+            });
+        }
+        let ca = Self::new(name, life_s)?;
+        std::fs::write(&cert_path, &ca.pem)?;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(KEY_MODE)
+            .open(&key_path)?
+            .write_all(ca.key.serialize_pem().as_bytes())?;
+        Ok(ca)
     }
 
     pub fn ca_pem(&self) -> String {
-        self.cert.pem()
+        self.pem.clone()
     }
 
     pub fn issue(&self, csr_pem: &str, ep_id: &str, now_s: u64) -> Result<Issued, CaError> {
@@ -187,5 +228,27 @@ mod tests {
     #[test]
     fn junk() {
         assert!(ca().issue("not a csr", EP, NOW).is_err());
+    }
+
+    #[test]
+    fn kept() {
+        let dir = std::env::temp_dir().join(format!("rcp-ca-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let first = TestCa::load_or_create(&dir, "kept ca", LIFE).unwrap();
+        let (_, i) = issued(&first);
+        let again = TestCa::load_or_create(&dir, "kept ca", LIFE).unwrap();
+        assert_eq!(first.ca_pem(), again.ca_pem());
+        let (cp, ap) = (pem_of(&i.cert_pem), pem_of(&again.ca_pem()));
+        let c = cp.parse_x509().unwrap();
+        let root = ap.parse_x509().unwrap();
+        assert!(c.verify_signature(Some(root.public_key())).is_ok());
+        let (_, later) = issued(&again);
+        let lp = pem_of(&later.cert_pem);
+        assert!(lp
+            .parse_x509()
+            .unwrap()
+            .verify_signature(Some(root.public_key()))
+            .is_ok());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 }
