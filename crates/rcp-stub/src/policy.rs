@@ -2,11 +2,15 @@ use common::sign::{public_hex, sign, Seed};
 use proto::admin::PolicyChange;
 use proto::policy::{PolicyBundle, SignedBundle};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 pub const FIRST_VER: u64 = 1;
+pub const POLICIES_FILE: &str = "policies.json";
+const TMP_SUFFIX: &str = "tmp";
 
 pub struct PolicyAuthor {
+    file: Option<PathBuf>,
     seed: Seed,
     template: PolicyBundle,
     bundles: Mutex<HashMap<String, PolicyBundle>>,
@@ -51,9 +55,36 @@ fn apply(bundle: &mut PolicyBundle, change: PolicyChange) {
 impl PolicyAuthor {
     pub fn new(seed: Seed, template: PolicyBundle) -> Self {
         Self {
+            file: None,
             seed,
             template,
             bundles: Mutex::new(HashMap::new()),
+        }
+    }
+
+    pub fn keep_in(mut self, dir: &Path) -> Result<Self, String> {
+        let file = dir.join(POLICIES_FILE);
+        if file.exists() {
+            let raw = std::fs::read_to_string(&file).map_err(|e| e.to_string())?;
+            let saved: HashMap<String, PolicyBundle> =
+                serde_json::from_str(&raw).map_err(|e| e.to_string())?;
+            self.lock().extend(saved);
+        }
+        self.file = Some(file);
+        Ok(self)
+    }
+
+    fn save(&self, all: &HashMap<String, PolicyBundle>) {
+        let Some(file) = &self.file else {
+            return;
+        };
+        let tmp = file.with_extension(TMP_SUFFIX);
+        let wrote = serde_json::to_vec(all)
+            .map_err(|e| e.to_string())
+            .and_then(|b| std::fs::write(&tmp, b).map_err(|e| e.to_string()))
+            .and_then(|()| std::fs::rename(&tmp, file).map_err(|e| e.to_string()));
+        if let Err(e) = wrote {
+            eprintln!("rcp policies not saved: {e}");
         }
     }
 
@@ -76,10 +107,15 @@ impl PolicyAuthor {
 
     pub fn current(&self, tenant: &str, now_s: u64) -> SignedBundle {
         let mut all = self.lock();
+        let made = !all.contains_key(tenant);
         let b = all
             .entry(tenant.to_string())
             .or_insert_with(|| self.fresh(tenant, now_s));
-        seal(&self.seed, b)
+        let sealed = seal(&self.seed, b);
+        if made {
+            self.save(&all);
+        }
+        sealed
     }
 
     pub fn change(&self, tenant: &str, change: PolicyChange, now_s: u64) -> SignedBundle {
@@ -90,7 +126,9 @@ impl PolicyAuthor {
         apply(b, change);
         b.ver += 1;
         b.issued_at = now_s;
-        seal(&self.seed, b)
+        let sealed = seal(&self.seed, b);
+        self.save(&all);
+        sealed
     }
 
     pub fn newer(&self, tenant: &str, have: u64, now_s: u64) -> Option<SignedBundle> {
@@ -156,6 +194,24 @@ mod tests {
 
     fn open(s: &SignedBundle) -> PolicyBundle {
         serde_json::from_str(&s.body).unwrap()
+    }
+
+    #[test]
+    fn policies_survive_restart() {
+        let dir = std::env::temp_dir().join(format!("rcp-pol-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let _ = std::fs::remove_file(dir.join(POLICIES_FILE));
+        let a = PolicyAuthor::new(SEED, sample_template())
+            .keep_in(&dir)
+            .unwrap();
+        a.change("T1", faster(), NOW);
+        let v = a.change("T1", faster(), NOW).ver;
+        let b = PolicyAuthor::new(SEED, sample_template())
+            .keep_in(&dir)
+            .unwrap();
+        assert_eq!(b.current("T1", NOW).ver, v);
+        assert_eq!(b.change("T1", faster(), NOW).ver, v + 1);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

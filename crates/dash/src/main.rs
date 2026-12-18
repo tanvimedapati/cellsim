@@ -607,9 +607,88 @@ async fn admin_enrolments(State(a): State<Shared>) -> Reply {
 
 #[derive(Deserialize)]
 struct PreRegister {
+    #[serde(default)]
     tenant: String,
     group: Option<String>,
     label: Option<String>,
+}
+
+async fn groups_of(a: &App, tenant: &str) -> Vec<String> {
+    let mut out = vec![DEFAULT_GROUP.to_string()];
+    let Some(c) = a.cell_of(tenant).await else {
+        return out;
+    };
+    let body = run_sql(
+        &c.pool,
+        "SELECT body FROM policy_bundles WHERE tenant = $1 ORDER BY ver DESC LIMIT 1",
+        &[tenant],
+        &[],
+    )
+    .await
+    .ok()
+    .and_then(|b| serde_json::from_str::<PolicyBundle>(&b).ok());
+    if let Some(b) = body {
+        out.extend(b.groups.keys().cloned());
+        for p in &b.peers {
+            out.push(p.from.clone());
+            out.push(p.to.clone());
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
+}
+
+async fn known_group(a: &App, tenant: &str, group: Option<String>) -> Result<String, Fail> {
+    let group = group
+        .filter(|g| !g.is_empty())
+        .unwrap_or_else(|| DEFAULT_GROUP.into());
+    if groups_of(a, tenant).await.contains(&group) {
+        Ok(group)
+    } else {
+        Err(refuse(
+            StatusCode::BAD_REQUEST,
+            format!("{tenant} has no group called {group}"),
+        ))
+    }
+}
+
+async fn register_for(
+    a: &App,
+    w: &Who,
+    tenant: &str,
+    group: Option<String>,
+    label: Option<String>,
+) -> Result<Json<Value>, Fail> {
+    let g = a
+        .global
+        .as_ref()
+        .ok_or_else(|| refuse(StatusCode::SERVICE_UNAVAILABLE, "no global control plane"))?;
+    let label = label.unwrap_or_default().trim().to_string();
+    if label.len() > LABEL_MAX || label.chars().any(char::is_control) {
+        return Err(refuse(
+            StatusCode::BAD_REQUEST,
+            "label is too long or has odd characters",
+        ));
+    }
+    let group = known_group(a, tenant, group).await?;
+    let v = g
+        .pre_register(tenant, &group, &label)
+        .await
+        .map_err(gcp_fail)?;
+    if let Some(c) = v["cell"].as_str().and_then(|id| cell_by_id(a, id)) {
+        note(
+            c,
+            w,
+            "endpoint.preregister",
+            &format!(
+                "{} for {tenant} ({label})",
+                v["pre_id"].as_str().unwrap_or("")
+            ),
+        )
+        .await;
+    }
+    Ok(Json(traced(a, v).await))
 }
 
 async fn preregister(
@@ -617,44 +696,73 @@ async fn preregister(
     Extension(w): Extension<Who>,
     Json(b): Json<PreRegister>,
 ) -> Result<Json<Value>, Fail> {
+    register_for(&a, &w, &b.tenant, b.group, b.label).await
+}
+
+async fn tenant_preregister(
+    State(a): State<Shared>,
+    Extension(w): Extension<Who>,
+    Json(b): Json<PreRegister>,
+) -> Result<Json<Value>, Fail> {
+    register_for(&a, &w, &w.tenant, b.group, b.label).await
+}
+
+async fn tenant_enrolments(State(a): State<Shared>, Extension(w): Extension<Who>) -> Reply {
+    let g = a.global.as_ref().ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let list = g.pre_list().await.map_err(|e| {
+        eprintln!("enrolments: {}", e.msg);
+        StatusCode::BAD_GATEWAY
+    })?;
+    let mut out = Vec::new();
+    for v in list.into_iter().rev() {
+        if v["tenant"].as_str() == Some(w.tenant.as_str()) {
+            out.push(traced(&a, v).await);
+        }
+    }
+    Ok(Json(json!({"enrolments": out})).into_response())
+}
+
+async fn credential_of(a: &App, tenant: Option<&str>, pre: &str) -> Result<Json<Value>, Fail> {
     let g = a
         .global
         .as_ref()
         .ok_or_else(|| refuse(StatusCode::SERVICE_UNAVAILABLE, "no global control plane"))?;
-    let label = b.label.unwrap_or_default().trim().to_string();
-    if label.len() > LABEL_MAX || label.chars().any(char::is_control) {
+    let list = g.pre_list().await.map_err(gcp_fail)?;
+    let mine = list.iter().any(|v| {
+        v["pre_id"].as_str() == Some(pre) && tenant.is_none_or(|t| v["tenant"].as_str() == Some(t))
+    });
+    if !mine {
         return Err(refuse(
-            StatusCode::BAD_REQUEST,
-            "label is too long or has odd characters",
+            StatusCode::NOT_FOUND,
+            "unknown pre-registered endpoint",
         ));
     }
-    let group = b
-        .group
-        .filter(|g| !g.is_empty())
-        .unwrap_or_else(|| DEFAULT_GROUP.into());
-    let v = g
-        .pre_register(&b.tenant, &group, &label)
-        .await
-        .map_err(gcp_fail)?;
-    if let Some(c) = v["cell"].as_str().and_then(|id| cell_by_id(&a, id)) {
-        note(
-            c,
-            &w,
-            "endpoint.preregister",
-            &format!(
-                "{} for {} ({label})",
-                v["pre_id"].as_str().unwrap_or(""),
-                b.tenant
-            ),
-        )
-        .await;
-    }
-    Ok(Json(traced(&a, v).await))
+    let token = g.collect(pre).await.map_err(gcp_fail)?;
+    done(json!({"pre_id": pre, "token": token}))
+}
+
+async fn tenant_credential(
+    State(a): State<Shared>,
+    Extension(w): Extension<Who>,
+    Path(pre): Path<String>,
+) -> Result<Json<Value>, Fail> {
+    credential_of(&a, Some(&w.tenant), &pre).await
+}
+
+async fn admin_credential(
+    State(a): State<Shared>,
+    Path(pre): Path<String>,
+) -> Result<Json<Value>, Fail> {
+    credential_of(&a, None, &pre).await
+}
+
+async fn tenant_groups(State(a): State<Shared>, Extension(w): Extension<Who>) -> Reply {
+    Ok(Json(json!({"groups": groups_of(&a, &w.tenant).await})).into_response())
 }
 
 #[derive(Deserialize)]
 struct StartPre {
-    token: String,
+    token: Option<String>,
 }
 
 async fn preregister_start(
@@ -663,6 +771,24 @@ async fn preregister_start(
     Path(pre): Path<String>,
     Json(b): Json<StartPre>,
 ) -> Result<Json<Value>, Fail> {
+    start_pre(&a, &w, None, &pre, b.token).await
+}
+
+async fn tenant_start(
+    State(a): State<Shared>,
+    Extension(w): Extension<Who>,
+    Path(pre): Path<String>,
+) -> Result<Json<Value>, Fail> {
+    start_pre(&a, &w, Some(&w.tenant), &pre, None).await
+}
+
+async fn start_pre(
+    a: &App,
+    w: &Who,
+    only: Option<&str>,
+    pre: &str,
+    given: Option<String>,
+) -> Result<Json<Value>, Fail> {
     let g = a
         .global
         .as_ref()
@@ -670,26 +796,33 @@ async fn preregister_start(
     let list = g.pre_list().await.map_err(gcp_fail)?;
     let v = list
         .iter()
-        .find(|v| v["pre_id"].as_str() == Some(pre.as_str()))
+        .find(|v| {
+            v["pre_id"].as_str() == Some(pre)
+                && only.is_none_or(|t| v["tenant"].as_str() == Some(t))
+        })
         .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "unknown pre-registered endpoint"))?;
     if v["state"] != "pending" {
         return Err(refuse(
             StatusCode::CONFLICT,
-            "this credential is not pending",
+            "this endpoint has no waiting credential yet: its region has not issued it, or it is already enrolled",
         ));
     }
     let c = v["cell"]
         .as_str()
-        .and_then(|id| cell_by_id(&a, id))
+        .and_then(|id| cell_by_id(a, id))
         .ok_or_else(|| {
             refuse(
                 StatusCode::NOT_FOUND,
                 "its cell is not known to this dashboard",
             )
         })?;
+    let token = match given.filter(|t| !t.is_empty()) {
+        Some(t) => t,
+        None => g.collect(pre).await.map_err(gcp_fail)?,
+    };
     let tenant = v["tenant"].as_str().unwrap_or_default();
     let epm = format!("{}:{}", c.sim.run.epm_host, c.sim.ports.epm_https);
-    let body = json!({"id": pre, "cell": c.id, "tenant": tenant, "epm": epm, "tokens": [b.token]})
+    let body = json!({"id": pre, "cell": c.id, "tenant": tenant, "epm": epm, "tokens": [token]})
         .to_string();
     let (code, text) = http::call(
         &a.cfg.fleetd,
@@ -706,7 +839,7 @@ async fn preregister_start(
             format!("fleet agent said {code}: {text}"),
         ));
     }
-    note(c, &w, "endpoint.start", &format!("{pre} for {tenant}")).await;
+    note(c, w, "endpoint.start", &format!("{pre} for {tenant}")).await;
     done(json!({"fleet": pre}))
 }
 
@@ -1419,7 +1552,7 @@ async fn provision(
         .cell_of(&b.tenant)
         .await
         .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "unknown tenant"))?;
-    let group = b.group.unwrap_or_else(|| DEFAULT_GROUP.into());
+    let group = known_group(&a, &b.tenant, b.group).await?;
     room(&a, c, b.count).await?;
     let id = start_fleet(&a, c, &w, &b.tenant, &group, b.count).await?;
     done(json!({"fleet": id, "tokens": b.count}))
@@ -1765,6 +1898,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/provision", post(provision))
         .route("/preregister", post(preregister))
         .route("/preregister/{pre}/start", post(preregister_start))
+        .route("/preregister/{pre}/credential", post(admin_credential))
         .route("/act", post(act))
         .route("/policy", post(publish_policy))
         .route("/base-policy", get(base_policy_route))
@@ -1772,6 +1906,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .layer(g(Need::DashWrite));
     let tenant = tenant_routes()
         .route("/policy", post(publish_own_policy))
+        .route("/groups", get(tenant_groups))
+        .route("/preregister", post(tenant_preregister))
+        .route("/enrolments", get(tenant_enrolments))
+        .route("/enrolments/{pre}/credential", post(tenant_credential))
+        .route("/enrolments/{pre}/start", post(tenant_start))
         .layer(g(Need::DashTenant));
     let eki = Router::new()
         .route("/overview", get(eki_overview))

@@ -46,6 +46,12 @@ pub trait KeyLedger {
 
     fn keys_left(&self, set_id: &str) -> impl Future<Output = Result<u32, LedgerError>> + Send;
 
+    fn mark_lost(
+        &self,
+        ep_id: &str,
+        set_id: &str,
+    ) -> impl Future<Output = Result<bool, LedgerError>> + Send;
+
     fn sets_since(
         &self,
         ep_id: &str,
@@ -169,6 +175,18 @@ impl KeyLedger for PgLedger {
         .await?;
         Ok(Consumed::Ok)
     }
+    async fn mark_lost(&self, ep_id: &str, set_id: &str) -> Result<bool, LedgerError> {
+        let hit = sqlx::query(
+            "UPDATE key_sets SET state = 'lost' WHERE set_id = $1 AND ep_id = $2 \
+             AND state = 'active' AND expires_at > now() RETURNING 1",
+        )
+        .bind(set_id)
+        .bind(ep_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        Ok(hit.is_some())
+    }
+
     async fn keys_left(&self, set_id: &str) -> Result<u32, LedgerError> {
         let row =
             sqlx::query("SELECT count(*) AS n FROM kauth WHERE set_id = $1 AND used_at IS NULL")
@@ -422,6 +440,28 @@ mod tests {
         assert_eq!(got.set_id, newer);
         assert!(got.active);
         assert_eq!(got.expires_at_s, t + 10 + LIFE_S);
+        clean(&f).await;
+    }
+
+    #[tokio::test]
+    async fn lost() {
+        let f = fix().await;
+        assert!(f.led.mark_lost(&f.ep, &f.set).await.unwrap());
+        let got = f.led.latest_set(&f.ep).await.unwrap().unwrap();
+        assert!(!got.active);
+        assert!(!f.led.mark_lost(&f.ep, &f.set).await.unwrap());
+        assert_eq!(
+            f.led.consume(&f.set, 0).await.unwrap(),
+            Consumed::SetExpired
+        );
+        clean(&f).await;
+    }
+
+    #[tokio::test]
+    async fn lost_not_theirs() {
+        let f = fix().await;
+        assert!(!f.led.mark_lost("someone-else", &f.set).await.unwrap());
+        assert!(f.led.latest_set(&f.ep).await.unwrap().unwrap().active);
         clean(&f).await;
     }
 

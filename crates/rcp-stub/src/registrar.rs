@@ -2,7 +2,7 @@
 //author : tanvi medapati
 use crate::ca::{CaError, TestCa};
 use crate::control::{Control, ControlError};
-use crate::tokens::{Standing, TokenStore};
+use crate::tokens::{Entry, Standing, TokenStore};
 use proto::admin::EndpointStatus;
 use proto::ep::RegisterReply;
 use proto::error::ErrorCode;
@@ -10,11 +10,15 @@ use proto::regional::{
     CellInfo, CertReply, CertReq, ControlKind, CredentialReply, CredentialReq, EnrolmentState,
     EnrolmentView, RegisterReq,
 };
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard};
 
+pub const REGISTRY_FILE: &str = "registry.json";
 const ID_DIGITS: usize = 4;
+const TMP_SUFFIX: &str = "tmp";
 
 #[derive(Debug, thiserror::Error)]
 pub enum RegError {
@@ -32,6 +36,8 @@ pub enum RegError {
     UnknownCell,
     #[error("that label already has a credential")]
     LabelInUse,
+    #[error("the cell is not answering")]
+    CellDown,
 }
 
 impl RegError {
@@ -43,12 +49,14 @@ impl RegError {
             RegError::UnknownCell => ErrorCode::UnknownCell,
             RegError::LabelInUse => ErrorCode::LabelInUse,
             RegError::Ca(CaError::Cert(_)) => ErrorCode::CsrMismatch,
-            RegError::Ca(_) | RegError::Cell(_) => ErrorCode::UpstreamUnavailable,
+            RegError::Ca(_) | RegError::Cell(_) | RegError::CellDown => {
+                ErrorCode::UpstreamUnavailable
+            }
         }
     }
 }
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Endpoint {
     pub tenant: String,
     pub group: String,
@@ -58,7 +66,15 @@ pub struct Endpoint {
     pub label: Option<String>,
 }
 
+#[derive(Serialize, Deserialize, Default)]
+struct Saved {
+    next: u64,
+    tokens: Vec<(String, Entry)>,
+    endpoints: Vec<(String, Endpoint)>,
+}
+
 pub struct Registrar<C> {
+    file: Option<PathBuf>,
     tokens: TokenStore,
     ca: TestCa,
     control: C,
@@ -70,6 +86,7 @@ pub struct Registrar<C> {
 impl<C: Control> Registrar<C> {
     pub fn new(ca: TestCa, control: C, policy_ver: u64) -> Self {
         Self {
+            file: None,
             tokens: TokenStore::new(),
             ca,
             control,
@@ -79,8 +96,50 @@ impl<C: Control> Registrar<C> {
         }
     }
 
+    pub fn keep_in(mut self, dir: &Path) -> Result<Self, ControlError> {
+        let file = dir.join(REGISTRY_FILE);
+        if file.exists() {
+            let raw =
+                std::fs::read_to_string(&file).map_err(|e| ControlError::Store(e.to_string()))?;
+            let saved: Saved =
+                serde_json::from_str(&raw).map_err(|e| ControlError::Store(e.to_string()))?;
+            self.next.store(saved.next.max(1), Ordering::Relaxed);
+            self.tokens.restore(saved.tokens);
+            self.lock().extend(saved.endpoints);
+        }
+        self.file = Some(file);
+        Ok(self)
+    }
+
+    fn save(&self) {
+        let Some(file) = &self.file else {
+            return;
+        };
+        let saved = Saved {
+            next: self.next.load(Ordering::Relaxed),
+            tokens: self.tokens.rows(),
+            endpoints: self
+                .lock()
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+        };
+        let tmp = file.with_extension(TMP_SUFFIX);
+        let wrote = serde_json::to_vec(&saved)
+            .map_err(|e| e.to_string())
+            .and_then(|b| std::fs::write(&tmp, b).map_err(|e| e.to_string()))
+            .and_then(|()| std::fs::rename(&tmp, file).map_err(|e| e.to_string()));
+        if let Err(e) = wrote {
+            eprintln!("rcp registry not saved: {e}");
+        }
+    }
+
     pub fn join(&self, info: &CellInfo) -> Result<(), ControlError> {
         self.control.join(info)
+    }
+
+    pub fn silent(&self) -> Vec<String> {
+        self.control.silent()
     }
 
     pub fn cells(&self) -> Vec<CellInfo> {
@@ -115,6 +174,7 @@ impl<C: Control> Registrar<C> {
             .into_iter()
             .find(|(t, _)| *t == req.tenant)
             .map(|(_, c)| c);
+        self.save();
         Ok(CredentialReply {
             token,
             expires_at_s: now_s + req.ttl_s,
@@ -185,6 +245,7 @@ impl<C: Control> Registrar<C> {
             ep.status = status;
             ep.clone()
         };
+        self.save();
         let kind = match status {
             EndpointStatus::Suspended => ControlKind::Suspend,
             EndpointStatus::Active => ControlKind::Resume,
@@ -230,6 +291,9 @@ impl<C: Control> Registrar<C> {
         if !self.control.serves(&who.tenant, &req.cell) {
             return Err(RegError::UnknownCell);
         }
+        if self.control.silent().contains(&req.cell) {
+            return Err(RegError::CellDown);
+        }
         let ep_id = self.next_id();
         let issued = self.ca.issue(&req.csr, &ep_id, now_s)?;
         let enrol = self
@@ -256,8 +320,10 @@ impl<C: Control> Registrar<C> {
         );
         if let Err(e) = sent {
             self.lock().remove(&ep_id);
+            self.save();
             return Err(e.into());
         }
+        self.save();
         Ok(RegisterReply {
             ep_id,
             tenant: enrol.tenant,
@@ -290,6 +356,7 @@ mod tests {
     struct Rec {
         log: Log,
         down: bool,
+        quiet: bool,
     }
 
     impl Control for Rec {
@@ -307,6 +374,14 @@ mod tests {
             let row = (kind, tenant.to_string(), ep_id.map(str::to_string));
             self.log.lock().unwrap().push(row);
             Ok(())
+        }
+
+        fn silent(&self) -> Vec<String> {
+            if self.quiet {
+                vec![CELL.to_string()]
+            } else {
+                Vec::new()
+            }
         }
     }
 
@@ -338,6 +413,62 @@ mod tests {
             .make("T1", "finance", 1, TTL, NOW)
             .unwrap()
             .remove(0)
+    }
+
+    fn kept(dir: &Path) -> Registrar<Rec> {
+        reg(Rec::default()).keep_in(dir).unwrap()
+    }
+
+    fn scratch(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("rcp-keep-{name}-{}", std::process::id()));
+        std::fs::create_dir_all(&d).unwrap();
+        let _ = std::fs::remove_file(d.join(REGISTRY_FILE));
+        d
+    }
+
+    #[test]
+    fn survives_restart() {
+        let dir = scratch("a");
+        let first = kept(&dir);
+        let want = CredentialReq {
+            tenant: "T1".into(),
+            group: "g".into(),
+            ttl_s: TTL,
+            label: "pre-0001".into(),
+        };
+        let t = first.credential(&want, NOW).unwrap().token;
+        let again = kept(&dir);
+        let seen = again.enrolment("pre-0001", NOW).unwrap();
+        assert_eq!(seen.state, EnrolmentState::Pending);
+        let out = again.register(&req(&t, &csr()), NOW).unwrap();
+        assert_eq!(out.ep_id, "ep-0001");
+        let third = kept(&dir);
+        let seen = third.enrolment("pre-0001", NOW).unwrap();
+        assert_eq!(seen.state, EnrolmentState::Enrolled);
+        assert_eq!(seen.ep_id.as_deref(), Some("ep-0001"));
+        let t2 = third
+            .tokens()
+            .make("T1", "g", 1, TTL, NOW)
+            .unwrap()
+            .remove(0);
+        assert_eq!(
+            third.register(&req(&t2, &csr()), NOW).unwrap().ep_id,
+            "ep-0002"
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn cell_silent() {
+        let r = reg(Rec {
+            quiet: true,
+            ..Rec::default()
+        });
+        let t = token(&r);
+        let got = r.register(&req(&t, &csr()), NOW);
+        assert!(matches!(got, Err(RegError::CellDown)));
+        assert_eq!(r.count(), 0);
+        assert!(r.tokens().peek(&t, NOW).is_ok());
     }
 
     #[test]

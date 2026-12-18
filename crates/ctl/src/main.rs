@@ -15,8 +15,11 @@ const WAIT: Duration = Duration::from_secs(5);
 const TOKENS_PATH: &str = "/rcp/v1/tokens";
 const POLICY_PATH: &str = "/rcp/v1/policy";
 const ENDPOINTS_PATH: &str = "/rcp/v1/endpoints";
+const MODE_DOWN: &str = "down";
+const MODE_RESUME: &str = "resume";
+const MODE_RESUME_COLD: &str = "resume-cold";
 const USAGE: &str =
-    "usage:\n  ctl certs <config>\n  ctl token <config> <tenant> <group> <count> <ttl_s>\n  ctl policy <config> <tenant> <auth_interval_s>\n  ctl assign <config> <tenant>...\n  ctl suspend|resume <config> <ep_id>...\n  ctl run <config> steady|register|all <out_dir>\n  ctl cell <config> <out_dir> serve|steady|register|all\n  ctl region <config> <out_dir> serve";
+    "usage:\n  ctl certs <config>\n  ctl token <config> <tenant> <group> <count> <ttl_s>\n  ctl policy <config> <tenant> <auth_interval_s>\n  ctl assign <config> <tenant>...\n  ctl suspend|resume <config> <ep_id>...\n  ctl run <config> steady|register|all <out_dir>\n  ctl cell <config> <out_dir> serve|resume|resume-cold|down|steady|register|all\n  ctl region <config> <out_dir> serve";
 
 type Fail = Box<dyn std::error::Error>;
 
@@ -159,11 +162,22 @@ async fn cell(cfg: Settings, config: &Path, rest: &[String]) -> Result<(), Fail>
     let out = Path::new(out);
     let mut cell = Cell::new(cfg.clone(), config, out)?;
     cell.stop_old();
-    cell.rotate()?;
-    cell.clear().await?;
+    if what == MODE_DOWN {
+        println!("cell processes stopped, its data is kept");
+        return Ok(());
+    }
+    let keeps = what == MODE_RESUME || what == MODE_RESUME_COLD;
+    if what == MODE_RESUME_COLD {
+        cell.flush_cache().await?;
+    }
+    if !keeps {
+        cell.rotate()?;
+        cell.clear().await?;
+    }
     cell.start()?;
     println!("cell is up, results go to {}", out.display());
-    let results = if what == "serve" {
+    let serving = keeps || what == "serve";
+    let results = if serving {
         cell.watch(stop_signal()).await;
         Ok(Vec::new())
     } else {
@@ -180,7 +194,7 @@ async fn cell(cfg: Settings, config: &Path, rest: &[String]) -> Result<(), Fail>
     };
     cell.finish(&lines, status)?;
     let results = results?;
-    if what != "serve" {
+    if !serving {
         verdict(&results)?;
     }
     Ok(())

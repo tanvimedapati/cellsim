@@ -48,6 +48,10 @@ pub trait Control: Send + Sync {
         Vec::new()
     }
 
+    fn silent(&self) -> Vec<String> {
+        Vec::new()
+    }
+
     fn known(&self, _tenant: &str) -> bool {
         true
     }

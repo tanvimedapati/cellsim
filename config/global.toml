@@ -3,6 +3,7 @@ tls_dir = "/home/ubuntu/cell-sim-run/global/tls"
 state_file = "/home/ubuntu/cell-sim-run/global/state.json"
 credential_ttl_s = 14400
 region_wait_s = 10
+queue_retry_s = 5
 
 [[regions]]
 id = "region-a"

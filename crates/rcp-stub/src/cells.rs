@@ -3,6 +3,7 @@ use proto::regional::{CellInfo, ControlKind};
 use std::collections::{BTreeMap, HashMap};
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 
 pub const TENANTS_FILE: &str = "tenants.json";
 const TENANT_MAX: usize = 63;
@@ -13,6 +14,7 @@ pub type Connect = Box<dyn Fn(&str) -> Result<Box<dyn Control>, ControlError> + 
 struct Member {
     info: CellInfo,
     link: Box<dyn Control>,
+    seen: Instant,
 }
 
 struct Strict {
@@ -24,6 +26,7 @@ pub struct CellRouter {
     connect: Connect,
     members: Mutex<HashMap<String, Member>>,
     strict: Option<Strict>,
+    silent_after: Duration,
 }
 
 fn valid_name(name: &str) -> bool {
@@ -40,7 +43,13 @@ impl CellRouter {
             connect,
             members: Mutex::new(HashMap::new()),
             strict: None,
+            silent_after: Duration::MAX,
         }
+    }
+
+    pub fn silent_after(mut self, after: Duration) -> Self {
+        self.silent_after = after;
+        self
     }
 
     pub fn strict(connect: Connect, dir: &Path) -> Result<Self, ControlError> {
@@ -59,6 +68,7 @@ impl CellRouter {
                 file,
                 tenants: Mutex::new(tenants),
             }),
+            silent_after: Duration::MAX,
         })
     }
 
@@ -132,6 +142,7 @@ impl Control for CellRouter {
             Member {
                 info: info.clone(),
                 link,
+                seen: Instant::now(),
             },
         );
         Ok(())
@@ -140,6 +151,17 @@ impl Control for CellRouter {
     fn cells(&self) -> Vec<CellInfo> {
         let mut v: Vec<CellInfo> = self.lock().values().map(|m| m.info.clone()).collect();
         v.sort_by(|a, b| a.cell.cmp(&b.cell));
+        v
+    }
+
+    fn silent(&self) -> Vec<String> {
+        let mut v: Vec<String> = self
+            .lock()
+            .values()
+            .filter(|m| m.seen.elapsed() >= self.silent_after)
+            .map(|m| m.info.cell.clone())
+            .collect();
+        v.sort();
         v
     }
 
@@ -268,6 +290,34 @@ mod tests {
         r.join(&info("c2", "T1", "a2")).unwrap();
         r.join(&info("c3", "T2", "a3")).unwrap();
         (r, log)
+    }
+
+    #[test]
+    fn heard_from() {
+        let (r, _) = router();
+        let r = r.silent_after(Duration::from_secs(60));
+        r.join(&info("c1", "T1", "a1")).unwrap();
+        assert!(r.silent().is_empty());
+    }
+
+    #[test]
+    fn gone_quiet() {
+        let (r, _) = router();
+        let r = r.silent_after(Duration::ZERO);
+        r.join(&info("c2", "T1", "a2")).unwrap();
+        r.join(&info("c1", "T1", "a1")).unwrap();
+        assert_eq!(r.silent(), vec!["c1".to_string(), "c2".to_string()]);
+    }
+
+    #[test]
+    fn rejoin_clears() {
+        let (r, _) = router();
+        let r = r.silent_after(Duration::from_millis(30));
+        r.join(&info("c1", "T1", "a1")).unwrap();
+        std::thread::sleep(Duration::from_millis(60));
+        assert_eq!(r.silent().len(), 1);
+        r.join(&info("c1", "T1", "a1")).unwrap();
+        assert!(r.silent().is_empty());
     }
 
     #[test]

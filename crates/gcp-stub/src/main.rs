@@ -1,6 +1,6 @@
 use common::pki::{acceptor, CA_CERT, REGIONAL_CERT, REGIONAL_KEY};
 use common::serve::{serve_tls, HANDSHAKE_TIMEOUT};
-use gcp_stub::api::{router, App};
+use gcp_stub::api::{flush, router, App};
 use gcp_stub::regional::HttpRegional;
 use gcp_stub::registry::Registry;
 use serde::Deserialize;
@@ -28,6 +28,7 @@ struct Config {
     state_file: String,
     credential_ttl_s: u64,
     region_wait_s: u64,
+    queue_retry_s: u64,
     #[serde(default)]
     regions: Vec<Seed>,
 }
@@ -67,6 +68,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         ttl_s: cfg.credential_ttl_s,
         clock,
     };
+    let retry = Duration::from_secs(cfg.queue_retry_s);
+    let queue = app.clone();
+    tokio::spawn(async move {
+        loop {
+            tokio::time::sleep(retry).await;
+            let sent = flush(&queue).await;
+            if sent > 0 {
+                println!("queue: issued {sent} waiting credentials");
+            }
+        }
+    });
     let addr = SocketAddr::from((BIND_IP, cfg.port));
     let listener = tokio::net::TcpListener::bind(addr).await?;
     println!(

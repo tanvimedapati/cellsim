@@ -53,6 +53,8 @@ impl AuthError {
     }
 }
 
+const KEYSET_LOST: &str = "keyset.lost";
+
 fn internal(e: impl std::fmt::Debug) -> AuthError {
     AuthError::Internal(format!("{e:?}"))
 }
@@ -114,9 +116,20 @@ impl<N: NonceStore, V: KeyVerifier, L: KeyLedger> Authenticator<N, V, L> {
         match checked {
             Ok(()) => {}
             Err(VerifyError::NoKey) => {
+                if self
+                    .ledger
+                    .mark_lost(ep_id, set_id)
+                    .await
+                    .map_err(internal)?
+                {
+                    self.ledger
+                        .audit(ep_id, KEYSET_LOST, set_id)
+                        .await
+                        .map_err(internal)?;
+                }
                 return self
                     .refuse(ep_id, AuthError::KeysetExpired, set_id, idx)
-                    .await
+                    .await;
             }
             Err(VerifyError::BadMac) => {
                 return self.refuse(ep_id, AuthError::BadMac, set_id, idx).await
@@ -213,6 +226,10 @@ mod tests {
     const HELD_S: u64 = 1500;
 
     async fn rig_with(ttl: u64, issued: u64, expires: u64) -> Rig {
+        build(ttl, issued, expires, true).await
+    }
+
+    async fn build(ttl: u64, issued: u64, expires: u64, held: bool) -> Rig {
         let cfg = Settings::parse(LAB_1K, "lab-1k").unwrap();
         let (port, user, db) = (cfg.db.pg_port, &cfg.db.pg_user, &cfg.db.cell_db);
         let ledger = PgLedger::connect(HOST, port, user, db).await.unwrap();
@@ -239,7 +256,9 @@ mod tests {
             .await
             .unwrap();
         let verifier = SoftVerifier::new();
-        verifier.install(&set, (0..COUNT).map(key).collect(), HELD_S);
+        if held {
+            verifier.install(&set, (0..COUNT).map(key).collect(), HELD_S);
+        }
         let auth = Authenticator::new(nonces, verifier, ledger, ttl, cfg.auth.nonce_bytes);
         Rig {
             auth,
@@ -280,6 +299,53 @@ mod tests {
             .iter()
             .map(|row| row.get("event"))
             .collect()
+    }
+
+    async fn state_of(r: &Rig, set: &str) -> String {
+        sqlx::query("SELECT state FROM key_sets WHERE set_id = $1")
+            .bind(set)
+            .fetch_one(&r.pool)
+            .await
+            .unwrap()
+            .get("state")
+    }
+
+    #[tokio::test]
+    async fn key_lost() {
+        let t = now_s();
+        let r = build(30, t, t + LIFE_S, false).await;
+        assert_eq!(go(&r, 0).await, Err(AuthError::KeysetExpired));
+        assert_eq!(state_of(&r, &r.set).await, "lost");
+        let seen = events(&r).await;
+        assert!(seen.contains(&"keyset.lost".to_string()));
+        assert!(seen.contains(&"auth.keyset_expired".to_string()));
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn not_my_set() {
+        let t = now_s();
+        let mine = build(30, t, t + LIFE_S, true).await;
+        let other = build(30, t, t + LIFE_S, false).await;
+        let c = mine.auth.challenge(&mine.ep).await.unwrap();
+        let m = mac(0, &c.nonce, &mine.ep);
+        let got = mine
+            .auth
+            .answer(&mine.ep, &c.nonce, &other.set, 0, &m)
+            .await;
+        assert_eq!(got, Err(AuthError::KeysetExpired));
+        assert_eq!(state_of(&other, &other.set).await, "active");
+        clean(&mine).await;
+        clean(&other).await;
+    }
+
+    #[tokio::test]
+    async fn gone_already() {
+        let t = now_s();
+        let r = build(30, t - 2 * LIFE_S, t - LIFE_S, false).await;
+        assert_eq!(go(&r, 0).await, Err(AuthError::KeysetExpired));
+        assert_eq!(state_of(&r, &r.set).await, "active");
+        clean(&r).await;
     }
 
     #[tokio::test]

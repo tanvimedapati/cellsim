@@ -161,6 +161,8 @@ impl CellInfo {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct CellList {
     pub cells: Vec<CellInfo>,
+    #[serde(default)]
+    pub silent: Vec<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

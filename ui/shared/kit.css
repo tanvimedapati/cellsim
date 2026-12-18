@@ -18,7 +18,7 @@ section{margin-top:34px}h3{display:flex;justify-content:space-between;align-item
 .grid{display:grid;gap:34px}.g2{grid-template-columns:1fr 1fr}.g3{grid-template-columns:repeat(3,1fr)}@media(max-width:1000px){.g2,.g3{grid-template-columns:1fr}}
 table{width:100%;border-collapse:collapse}th{text-align:left;font-size:11px;text-transform:uppercase;letter-spacing:.07em;color:var(--mut);font-weight:600;padding:8px 10px 8px 0;border-bottom:1px solid #000}
 td{padding:9px 10px 9px 0;border-bottom:1px solid var(--line)}tbody tr:hover{background:var(--soft)}
-.badge{display:inline-block;padding:1px 10px;border-radius:99px;font-size:12px;border:1px solid #000}.badge.on{background:#000;color:#fff}.badge.off{background:#fff;color:#000;text-decoration:line-through}
+.badge{display:inline-block;padding:1px 10px;border-radius:99px;font-size:12px;border:1px solid #000}.badge.on{background:#000;color:#fff}.badge.off{background:#fff;color:#000}
 button{font:inherit;padding:6px 14px;border:1px solid #000;background:#fff;color:#000;border-radius:99px;cursor:pointer;margin-right:6px}
 button:hover:not(:disabled){background:var(--soft)}button.sel{background:#000;color:#fff}button:disabled{opacity:.3;cursor:default}
 select,input{font:inherit;padding:7px 10px;border:1px solid #000;border-radius:8px;background:#fff}

@@ -10,6 +10,14 @@ pub struct Run {
     pub epm_instances: u8,
     #[serde(default)]
     pub region_id: Option<String>,
+    #[serde(default = "cell_silent_s")]
+    pub cell_silent_s: u64,
+}
+
+const CELL_SILENT_S: u64 = 30;
+
+fn cell_silent_s() -> u64 {
+    CELL_SILENT_S
 }
 
 #[derive(Debug, Clone, Deserialize)]

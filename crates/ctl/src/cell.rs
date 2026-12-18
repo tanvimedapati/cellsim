@@ -152,6 +152,10 @@ impl Cell {
             .connect()
             .await?;
         pg.execute(TRUNCATE).await?;
+        self.flush_cache().await
+    }
+
+    pub async fn flush_cache(&self) -> Result<(), Fail> {
         let client = redis::Client::open(format!("redis://{DB_HOST}:{}", self.cfg.db.redis_port))?;
         let mut conn = client.get_multiplexed_async_connection().await?;
         redis::cmd("FLUSHALL").query_async::<()>(&mut conn).await?;

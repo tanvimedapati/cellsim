@@ -14,6 +14,7 @@ pub const REGIONS: &str = "/gcp/v1/regions";
 pub const TENANTS: &str = "/gcp/v1/tenants";
 
 pub const ENDPOINTS: &str = "/gcp/v1/endpoints";
+const UNREACHABLE: &str = "region_unreachable";
 
 #[derive(Clone)]
 pub struct App {
@@ -62,6 +63,7 @@ pub fn router(app: App) -> Router {
         .route("/gcp/v1/tenants/{name}", get(tenant).delete(remove_tenant))
         .route(ENDPOINTS, post(pre_register).get(pre_list))
         .route("/gcp/v1/endpoints/{pre_id}", get(pre_one))
+        .route("/gcp/v1/endpoints/{pre_id}/credential", post(pre_collect))
         .with_state(app)
 }
 
@@ -152,6 +154,8 @@ struct PreView {
     serial: Option<String>,
     error: Option<String>,
     token: Option<String>,
+    queued: bool,
+    ready: bool,
 }
 
 fn state_name(s: EnrolmentState) -> &'static str {
@@ -164,8 +168,13 @@ fn state_name(s: EnrolmentState) -> &'static str {
 
 async fn view_of(app: &App, p: Pre) -> PreView {
     let rcp = app.reg.region_rcp(&p.region).unwrap_or_default();
-    let live = app.regional.enrolment(&p.region, &rcp, &p.pre_id).await;
+    let live = if p.queued {
+        Ok(None)
+    } else {
+        app.regional.enrolment(&p.region, &rcp, &p.pre_id).await
+    };
     let (state, ep_id, serial, cell, error) = match live {
+        Ok(None) if p.queued => ("queued".to_string(), None, None, None, None),
         Ok(Some(EnrolmentView {
             state,
             ep_id,
@@ -176,6 +185,10 @@ async fn view_of(app: &App, p: Pre) -> PreView {
         Ok(None) => ("lost".into(), None, None, None, None),
         Err(e) => ("unknown".into(), None, None, None, Some(e.msg)),
     };
+    if state == "enrolled" && p.waiting_token.is_some() {
+        let _ = app.reg.forget(&p.pre_id);
+    }
+    let ready = p.waiting_token.is_some() && state == "pending";
     PreView {
         pre_id: p.pre_id,
         tenant: p.tenant,
@@ -190,6 +203,8 @@ async fn view_of(app: &App, p: Pre) -> PreView {
         serial,
         error,
         token: None,
+        queued: p.queued,
+        ready,
     }
 }
 
@@ -205,25 +220,90 @@ async fn pre_register(
         ttl_s,
         label: pre_id.clone(),
     };
-    let got = app
-        .regional
-        .credential(&home.region, &home.rcp, req)
-        .await?;
     let now = (app.clock)();
-    let pre = Pre {
+    let mut pre = Pre {
         pre_id,
         tenant: b.tenant,
         label: b.label.unwrap_or_default(),
         group: b.group,
-        region: home.region,
-        cell: got.cell,
+        region: home.region.clone(),
+        cell: None,
         created_at_s: now,
-        expires_at_s: got.expires_at_s,
+        expires_at_s: now + ttl_s,
+        queued: false,
+        ttl_s,
+        waiting_token: None,
     };
-    app.reg.record_pre(pre.clone())?;
-    let mut view = view_of(&app, pre).await;
-    view.token = Some(got.token);
-    Ok((StatusCode::CREATED, Json(view)))
+    match app.regional.credential(&home.region, &home.rcp, req).await {
+        Ok(got) => {
+            pre.cell = got.cell;
+            pre.expires_at_s = got.expires_at_s;
+            pre.waiting_token = Some(got.token.clone());
+            app.reg.record_pre(pre.clone())?;
+            let mut view = view_of(&app, pre).await;
+            view.token = Some(got.token);
+            Ok((StatusCode::CREATED, Json(view)))
+        }
+        Err(r) if r.code == UNREACHABLE => {
+            pre.queued = true;
+            app.reg.record_pre(pre.clone())?;
+            Ok((StatusCode::ACCEPTED, Json(view_of(&app, pre).await)))
+        }
+        Err(r) => Err(r.into()),
+    }
+}
+
+pub async fn flush(app: &App) -> usize {
+    let mut sent = 0;
+    for mut pre in app.reg.queued() {
+        let Some(rcp) = app.reg.region_rcp(&pre.region) else {
+            continue;
+        };
+        let req = CredentialReq {
+            tenant: pre.tenant.clone(),
+            group: pre.group.clone(),
+            ttl_s: pre.ttl_s,
+            label: pre.pre_id.clone(),
+        };
+        match app.regional.credential(&pre.region, &rcp, req).await {
+            Ok(got) => {
+                pre.queued = false;
+                pre.cell = got.cell;
+                pre.expires_at_s = got.expires_at_s;
+                pre.waiting_token = Some(got.token);
+            }
+            Err(r) if r.code == UNREACHABLE => continue,
+            Err(_) => pre.queued = false,
+        }
+        if app.reg.record_pre(pre).is_ok() {
+            sent += 1;
+        }
+    }
+    sent
+}
+
+#[derive(Serialize)]
+struct Handed {
+    token: String,
+}
+
+async fn pre_collect(
+    State(app): State<App>,
+    Path(id): Path<String>,
+) -> Result<Json<Handed>, Failure> {
+    let none = || {
+        Failure(
+            StatusCode::NOT_FOUND,
+            "no_credential",
+            "no credential is waiting for this endpoint".into(),
+        )
+    };
+    let pre = app.reg.pre(&id).ok_or_else(none)?;
+    let view = view_of(&app, pre).await;
+    match app.reg.waiting(&id) {
+        Some(token) if view.state == "pending" => Ok(Json(Handed { token })),
+        _ => Err(none()),
+    }
 }
 
 #[derive(Deserialize)]
@@ -539,27 +619,61 @@ mod tests {
 
     #[tokio::test]
     async fn pre_region_down() {
-        let app = router(with(Fake {
+        let app = with(Fake {
             down: true,
             taken: None,
-        }));
+        });
+        let r = router(app.clone());
         call(
-            &app,
+            &r,
             "PUT",
             "/gcp/v1/regions/region-a",
             r#"{"rcp":"127.0.0.1:19104","eki":"127.0.0.1:19105"}"#,
         )
         .await;
-        call(&app, "POST", TENANTS, r#"{"name":"veltris"}"#).await;
-        let (s, _) = call(
-            &app,
-            "POST",
-            ENDPOINTS,
-            r#"{"tenant":"veltris","group":"g"}"#,
+        call(&r, "POST", TENANTS, r#"{"name":"veltris"}"#).await;
+        let (s, v) = call(&r, "POST", ENDPOINTS, r#"{"tenant":"veltris","group":"g"}"#).await;
+        assert_eq!(s, StatusCode::ACCEPTED);
+        assert_eq!(v["state"], "queued");
+        assert!(v["token"].is_null());
+        assert_eq!(flush(&app).await, 0);
+        assert_eq!(app.reg.queued().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn queued_then_served() {
+        let down = with(Fake {
+            down: true,
+            taken: None,
+        });
+        let r = router(down.clone());
+        call(
+            &r,
+            "PUT",
+            "/gcp/v1/regions/region-a",
+            r#"{"rcp":"127.0.0.1:19104","eki":"127.0.0.1:19105"}"#,
         )
         .await;
-        assert_eq!(s, StatusCode::BAD_GATEWAY);
-        let (_, v) = call(&app, "GET", ENDPOINTS, "").await;
-        assert!(v["endpoints"].as_array().unwrap().is_empty());
+        call(&r, "POST", TENANTS, r#"{"name":"veltris"}"#).await;
+        call(&r, "POST", ENDPOINTS, r#"{"tenant":"veltris","group":"g"}"#).await;
+        let up = App {
+            regional: Arc::new(Fake {
+                down: false,
+                taken: None,
+            }),
+            ..down
+        };
+        assert_eq!(flush(&up).await, 1);
+        assert!(up.reg.queued().is_empty());
+        let r = router(up);
+        let (_, v) = call(&r, "GET", "/gcp/v1/endpoints/pre-0001", "").await;
+        assert_eq!(v["state"], "pending");
+        assert_eq!(v["ready"], true);
+        let (s, t) = call(&r, "POST", "/gcp/v1/endpoints/pre-0001/credential", "").await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(t["token"], "tok-pre-0001");
+        let (s, t) = call(&r, "POST", "/gcp/v1/endpoints/pre-0001/credential", "").await;
+        assert_eq!(s, StatusCode::OK);
+        assert_eq!(t["token"], "tok-pre-0001");
     }
 }

@@ -1,10 +1,11 @@
 use proto::error::ErrorCode;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::sync::{Mutex, MutexGuard};
 
 pub const TOKEN_BYTES: usize = 16;
 
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Enrol {
     pub tenant: String,
     pub group: String,
@@ -25,7 +26,8 @@ pub struct Seen {
     pub standing: Standing,
 }
 
-struct Entry {
+#[derive(Clone, Serialize, Deserialize)]
+pub struct Entry {
     enrol: Enrol,
     expires_at_s: u64,
     used: bool,
@@ -43,6 +45,17 @@ impl TokenStore {
 
     fn lock(&self) -> MutexGuard<'_, HashMap<String, Entry>> {
         self.map.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    pub fn rows(&self) -> Vec<(String, Entry)> {
+        self.lock()
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+
+    pub fn restore(&self, rows: Vec<(String, Entry)>) {
+        self.lock().extend(rows);
     }
 
     pub fn make(
@@ -261,6 +274,23 @@ mod tests {
             .filter(|ok| *ok)
             .count();
         assert_eq!(wins, 1);
+    }
+
+    #[test]
+    fn restored() {
+        let a = TokenStore::new();
+        let t = a
+            .make_labelled("T1", "g", "pre-1", TTL, NOW)
+            .unwrap()
+            .unwrap();
+        let b = TokenStore::new();
+        b.restore(a.rows());
+        assert_eq!(
+            b.by_label("pre-1", NOW).unwrap().standing,
+            Standing::Pending
+        );
+        assert!(b.take(&t, NOW).is_ok());
+        assert_eq!(b.by_label("pre-1", NOW).unwrap().standing, Standing::Used);
     }
 
     #[test]

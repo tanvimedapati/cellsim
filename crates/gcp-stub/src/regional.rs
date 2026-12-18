@@ -72,6 +72,9 @@ impl Regional for HttpRegional {
             let reply: Result<CredentialReply, CallFailure> =
                 client?.call(RCP_CREDENTIALS, &req).await;
             reply.map_err(|f| {
+                if let CallFailure::Transport(e) = &f {
+                    return unreachable(e);
+                }
                 let r = f.into_reply();
                 Refusal {
                     code: serde_json::to_value(r.code)

@@ -58,6 +58,12 @@ pub struct Pre {
     pub cell: Option<String>,
     pub created_at_s: u64,
     pub expires_at_s: u64,
+    #[serde(default)]
+    pub queued: bool,
+    #[serde(default)]
+    pub ttl_s: u64,
+    #[serde(default)]
+    pub waiting_token: Option<String>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -231,6 +237,34 @@ impl Registry {
         self.commit(&mut guard, next)
     }
 
+    pub fn queued(&self) -> Vec<Pre> {
+        self.lock()
+            .pre
+            .values()
+            .filter(|p| p.queued)
+            .cloned()
+            .collect()
+    }
+
+    pub fn waiting(&self, id: &str) -> Option<String> {
+        self.lock()
+            .pre
+            .get(id)
+            .and_then(|p| p.waiting_token.clone())
+    }
+
+    pub fn forget(&self, id: &str) -> Result<(), RegistryError> {
+        let mut guard = self.lock();
+        if !guard.pre.get(id).is_some_and(|p| p.waiting_token.is_some()) {
+            return Ok(());
+        }
+        let mut next = guard.clone();
+        if let Some(p) = next.pre.get_mut(id) {
+            p.waiting_token = None;
+        }
+        self.commit(&mut guard, next)
+    }
+
     pub fn pre(&self, id: &str) -> Option<Pre> {
         self.lock().pre.get(id).cloned()
     }
@@ -395,6 +429,32 @@ mod tests {
     }
 
     #[test]
+    fn kept_until_forgotten() {
+        let r = two();
+        r.add_tenant("t1", None).unwrap();
+        let (id, home) = r.next_pre("t1").unwrap();
+        r.record_pre(Pre {
+            pre_id: id.clone(),
+            tenant: "t1".into(),
+            label: String::new(),
+            group: "g".into(),
+            region: home.region,
+            cell: None,
+            created_at_s: 1,
+            expires_at_s: 2,
+            queued: false,
+            ttl_s: 5,
+            waiting_token: Some("tok".into()),
+        })
+        .unwrap();
+        assert_eq!(r.waiting(&id), Some("tok".to_string()));
+        assert_eq!(r.waiting(&id), Some("tok".to_string()));
+        r.forget(&id).unwrap();
+        assert_eq!(r.waiting(&id), None);
+        assert_eq!(r.waiting("nope"), None);
+    }
+
+    #[test]
     fn pre_goes_with_tenant() {
         let r = two();
         r.add_tenant("t1", None).unwrap();
@@ -408,6 +468,9 @@ mod tests {
             cell: None,
             created_at_s: 1,
             expires_at_s: 2,
+            queued: false,
+            ttl_s: 0,
+            waiting_token: None,
         })
         .unwrap();
         assert_eq!(r.pres(Some("t1")).len(), 1);

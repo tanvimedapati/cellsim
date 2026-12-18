@@ -49,7 +49,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     std::fs::write(dir.join(CLIENTS_CA), ca.ca_pem())?;
     metrics::install(SocketAddr::from((BIND_IP, cfg.ports.metrics_rcp)))?;
     let seed = sign::load_or_create(&dir.join(POLICY_SEED))?;
-    let author = PolicyAuthor::new(seed, from_settings(&cfg, POLICY_TEMPLATE_TENANT, FIRST_VER));
+    let mut author =
+        PolicyAuthor::new(seed, from_settings(&cfg, POLICY_TEMPLATE_TENANT, FIRST_VER));
+    if cfg.run.region_id.is_some() {
+        author = author.keep_in(Path::new(&cfg.run.data_dir))?;
+    }
     std::fs::write(dir.join(POLICY_PUB), author.public_hex())?;
     let ca_pem = read(dir, CA_CERT)?;
     let pair = (read(dir, REGIONAL_CERT)?, read(dir, REGIONAL_KEY)?);
@@ -63,6 +67,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     });
     let cells = if cfg.run.region_id.is_some() {
         CellRouter::strict(connect, Path::new(&cfg.run.data_dir))?
+            .silent_after(Duration::from_secs(cfg.run.cell_silent_s))
     } else {
         CellRouter::new(connect)
     };
@@ -74,7 +79,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if let Some(own) = &own {
         cells.join(own)?;
     }
-    let reg = Registrar::new(ca, cells, POLICY_VER);
+    let mut reg = Registrar::new(ca, cells, POLICY_VER);
+    if cfg.run.region_id.is_some() {
+        reg = reg.keep_in(Path::new(&cfg.run.data_dir))?;
+    }
     let app = router(Arc::new(App {
         reg,
         author,

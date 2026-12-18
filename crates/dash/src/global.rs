@@ -12,6 +12,7 @@ const TENANTS: &str = "/gcp/v1/tenants";
 const ENDPOINTS: &str = "/gcp/v1/endpoints";
 const OK: u16 = 200;
 const CREATED: u16 = 201;
+const ACCEPTED: u16 = 202;
 const NO_CONTENT: u16 = 204;
 const NOT_FOUND: u16 = 404;
 
@@ -103,10 +104,26 @@ impl Global {
             .to_string()
             .into_bytes();
         let raw = self.http.post(ENDPOINTS, body).await.map_err(down)?;
-        if raw.status != CREATED {
+        if raw.status != CREATED && raw.status != ACCEPTED {
             return Err(refused(raw.status, &raw.body));
         }
         serde_json::from_slice(&raw.body).map_err(down)
+    }
+
+    pub async fn collect(&self, pre: &str) -> Result<String, Refused> {
+        let raw = self
+            .http
+            .post(&format!("{ENDPOINTS}/{pre}/credential"), Vec::new())
+            .await
+            .map_err(down)?;
+        if raw.status != OK {
+            return Err(refused(raw.status, &raw.body));
+        }
+        let v: Value = serde_json::from_slice(&raw.body).map_err(down)?;
+        v["token"]
+            .as_str()
+            .map(String::from)
+            .ok_or_else(|| down("no credential in reply"))
     }
 
     pub async fn pre_list(&self) -> Result<Vec<Value>, Refused> {

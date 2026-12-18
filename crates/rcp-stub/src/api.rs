@@ -177,6 +177,7 @@ async fn unassign<C: Control + 'static>(
 async fn cells<C: Control + 'static>(State(a): State<Arc<App<C>>>) -> Json<CellList> {
     Json(CellList {
         cells: a.reg.cells(),
+        silent: a.reg.silent(),
     })
 }
 
