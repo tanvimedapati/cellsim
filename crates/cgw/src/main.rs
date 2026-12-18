@@ -1,5 +1,6 @@
 use cgw::bus::RedisBus;
 use cgw::control::{router as control_router, Receiver};
+use cgw::join::keep_joined;
 use cgw::{router, Gateway};
 use common::client::HttpClient;
 use common::config::Settings;
@@ -7,6 +8,7 @@ use common::metrics;
 use common::pki::{acceptor, read, CA_CERT, CELL_CERT, CELL_KEY, EPM_CERT, EPM_KEY, REGIONAL_NAME};
 use common::serve::{serve_tls, HANDSHAKE_TIMEOUT};
 use common::tls;
+use proto::regional::CellInfo;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::sync::Arc;
@@ -38,15 +40,18 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         read(dir, CELL_KEY)?,
     );
     let tls_cfg = tls::client_config(&ca, Some((&cert, &key)))?;
-    let upstream = |port: u16| {
-        HttpClient::tls(
-            SocketAddr::from((UPSTREAM_IP, port)),
-            tls_cfg.clone(),
-            REGIONAL_NAME,
-            UPSTREAM_WAIT,
-        )
-    };
-    let gateway = Gateway::new(upstream(cfg.ports.rcp_stub)?, upstream(cfg.ports.eki_stub)?);
+    let upstream =
+        |addr: SocketAddr| HttpClient::tls(addr, tls_cfg.clone(), REGIONAL_NAME, UPSTREAM_WAIT);
+    let gateway = Gateway::new(upstream(cfg.rcp_addr())?, upstream(cfg.eki_addr())?);
+    if let Some(link) = &cfg.region {
+        let info = CellInfo {
+            cell: cfg.run.cell_id.clone(),
+            tenants: link.tenants.clone(),
+            control: cfg.control_addr().to_string(),
+        };
+        let every = Duration::from_secs(link.rejoin_s);
+        tokio::spawn(keep_joined(upstream(cfg.rcp_addr())?, info, every));
+    }
     let bus = RedisBus::connect(REDIS_HOST, cfg.db.redis_port)
         .await
         .map_err(|e| e.0)?;

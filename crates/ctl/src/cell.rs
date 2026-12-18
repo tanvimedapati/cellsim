@@ -1,5 +1,7 @@
 use common::client::HttpClient;
 use common::config::Settings;
+use common::pki::{CLIENTS_CA, POLICY_PUB};
+use eki_stub::seed::SEED_FILE;
 use scenarios::checks::CheckResult;
 use sqlx::postgres::PgConnectOptions;
 use sqlx::{ConnectOptions, Executor};
@@ -15,6 +17,7 @@ pub type Fail = Box<dyn std::error::Error>;
 
 const DB_HOST: &str = "127.0.0.1";
 const PROGRAMS: [&str; 4] = ["rcp-stub", "eki-stub", "cpol", "cgw"];
+const REGIONAL: [&str; 2] = ["rcp-stub", "eki-stub"];
 const EPM: &str = "epm";
 const START_GAP: Duration = Duration::from_secs(2);
 const STOP_WAIT: Duration = Duration::from_secs(2);
@@ -177,9 +180,28 @@ impl Cell {
         Ok(())
     }
 
+    fn sync_home(&self) -> Result<(), Fail> {
+        let Some(home) = &self.cfg.home else {
+            return Ok(());
+        };
+        let from = Path::new(&home.tls.dir);
+        let to = Path::new(&self.cfg.tls.dir);
+        for name in [CLIENTS_CA, POLICY_PUB] {
+            std::fs::copy(from.join(name), to.join(name))
+                .map_err(|e| format!("region is not up, no {name}: {e}"))?;
+        }
+        std::fs::create_dir_all(&self.cfg.run.data_dir)?;
+        let seed = Path::new(&home.run.data_dir).join(SEED_FILE);
+        std::fs::copy(&seed, Path::new(&self.cfg.run.data_dir).join(SEED_FILE))
+            .map_err(|e| format!("region is not up, no {SEED_FILE}: {e}"))?;
+        Ok(())
+    }
+
     pub fn start(&mut self) -> Result<(), Fail> {
         std::fs::copy(&self.config, self.out.join("config.toml"))?;
-        for p in PROGRAMS {
+        self.sync_home()?;
+        let own = self.cfg.home.is_none();
+        for p in PROGRAMS.iter().filter(|p| own || !REGIONAL.contains(p)) {
             self.spawn(p, p, None)?;
         }
         let ips = epm_ips(self.cfg.run.epm_instances);

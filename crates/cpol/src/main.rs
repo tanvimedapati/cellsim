@@ -41,12 +41,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         read(dir, CELL_KEY)?,
     );
     let tls_cfg = tls::client_config(&ca, Some((&cert, &key)))?;
-    let rcp = HttpClient::tls(
-        SocketAddr::from((BIND_IP, cfg.ports.rcp_stub)),
-        tls_cfg,
-        REGIONAL_NAME,
-        UPSTREAM_WAIT,
-    )?;
+    let rcp = HttpClient::tls(cfg.rcp_addr(), tls_cfg, REGIONAL_NAME, UPSTREAM_WAIT)?;
     let opts = PgConnectOptions::new()
         .host(DB_HOST)
         .port(cfg.db.pg_port)

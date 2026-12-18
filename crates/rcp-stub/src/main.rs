@@ -62,12 +62,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Ok(Box::new(sender) as Box<dyn Control>)
     });
     let cells = CellRouter::new(connect);
-    let own = CellInfo {
+    let own = cfg.run.region_id.is_none().then(|| CellInfo {
         cell: cfg.run.cell_id.clone(),
         tenants: Vec::new(),
-        control: SocketAddr::from((BIND_IP, cfg.ports.cell_control)).to_string(),
-    };
-    cells.join(&own)?;
+        control: cfg.control_addr().to_string(),
+    });
+    if let Some(own) = &own {
+        cells.join(own)?;
+    }
     let reg = Registrar::new(ca, cells, POLICY_VER);
     let app = router(Arc::new(App {
         reg,

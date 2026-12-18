@@ -9,6 +9,7 @@ scenarios.workspace = true
 proto.workspace = true
 common.workspace = true
 rcgen.workspace = true
+eki-stub.workspace = true
 time.workspace = true
 thiserror.workspace = true
 tokio.workspace = true

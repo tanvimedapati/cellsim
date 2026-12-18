@@ -1,5 +1,5 @@
 use serde::Deserialize;
-use std::net::IpAddr;
+use std::net::{IpAddr, Ipv4Addr, SocketAddr};
 use std::path::Path;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -8,6 +8,23 @@ pub struct Run {
     pub data_dir: String,
     pub epm_host: IpAddr,
     pub epm_instances: u8,
+    #[serde(default)]
+    pub region_id: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct RegionLink {
+    pub config: String,
+    #[serde(default)]
+    pub tenants: Vec<String>,
+    #[serde(default = "rejoin_s")]
+    pub rejoin_s: u64,
+}
+
+const REJOIN_S: u64 = 10;
+
+fn rejoin_s() -> u64 {
+    REJOIN_S
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -164,6 +181,10 @@ pub struct Settings {
     pub targets: Targets,
     pub checks: Checks,
     pub remote: Remote,
+    #[serde(default)]
+    pub region: Option<RegionLink>,
+    #[serde(skip)]
+    pub home: Option<Box<Settings>>,
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -175,6 +196,20 @@ pub enum ConfigError {
 }
 
 impl Settings {
+    pub fn rcp_addr(&self) -> SocketAddr {
+        let at = self.home.as_deref().unwrap_or(self);
+        SocketAddr::from((Ipv4Addr::LOCALHOST, at.ports.rcp_stub))
+    }
+
+    pub fn eki_addr(&self) -> SocketAddr {
+        let at = self.home.as_deref().unwrap_or(self);
+        SocketAddr::from((Ipv4Addr::LOCALHOST, at.ports.eki_stub))
+    }
+
+    pub fn control_addr(&self) -> SocketAddr {
+        SocketAddr::from((Ipv4Addr::LOCALHOST, self.ports.cell_control))
+    }
+
     pub fn parse(text: &str, name: &str) -> Result<Self, ConfigError> {
         toml::from_str(text).map_err(|e| ConfigError::Parse(name.to_string(), e))
     }
@@ -182,7 +217,11 @@ impl Settings {
     pub fn load(path: &Path) -> Result<Self, ConfigError> {
         let name = path.display().to_string();
         let text = std::fs::read_to_string(path).map_err(|e| ConfigError::Read(name.clone(), e))?;
-        Self::parse(&text, &name)
+        let mut cfg = Self::parse(&text, &name)?;
+        if let Some(link) = &cfg.region {
+            cfg.home = Some(Box::new(Self::load(Path::new(&link.config))?));
+        }
+        Ok(cfg)
     }
 }
 
@@ -197,6 +236,36 @@ mod tests {
         let s = Settings::parse(LAB_1K, "lab-1k").unwrap();
         assert_eq!(s.fleet.endpoints, 1000);
         assert_eq!(s.keys.set_size, 5);
+    }
+
+    #[test]
+    fn own_region_by_default() {
+        let s = Settings::parse(LAB_1K, "lab-1k").unwrap();
+        assert_eq!(s.rcp_addr().port(), s.ports.rcp_stub);
+        assert_eq!(s.eki_addr().port(), s.ports.eki_stub);
+        assert!(s.run.region_id.is_none());
+    }
+
+    #[test]
+    fn linked_region() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+        let home = root.join("config/regions/region-a.toml");
+        let text = format!(
+            "{LAB_1K}\n[region]\nconfig = {:?}\ntenants = [\"t1\"]\n",
+            home.display().to_string()
+        );
+        let path = std::env::temp_dir().join(format!("linked-{}.toml", std::process::id()));
+        std::fs::write(&path, text).unwrap();
+        let s = Settings::load(&path).unwrap();
+        std::fs::remove_file(&path).unwrap();
+        let region = Settings::load(&home).unwrap();
+        assert_eq!(s.rcp_addr().port(), region.ports.rcp_stub);
+        assert_eq!(s.eki_addr().port(), region.ports.eki_stub);
+        assert_ne!(s.rcp_addr().port(), s.ports.rcp_stub);
+        let r = s.region.unwrap();
+        assert_eq!(r.tenants, vec!["t1".to_string()]);
+        assert_eq!(r.rejoin_s, REJOIN_S);
+        assert_eq!(region.run.region_id.as_deref(), Some("region-a"));
     }
 
     #[test]

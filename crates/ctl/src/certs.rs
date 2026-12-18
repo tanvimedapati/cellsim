@@ -58,6 +58,32 @@ fn put(dir: &Path, name: &str, text: &str, secret: bool) -> Result<(), CertError
     Ok(())
 }
 
+pub fn generate_under(dir: &Path, cell_id: &str, home: &Path) -> Result<Vec<String>, CertError> {
+    if dir.join(CA_CERT).exists() {
+        return Err(CertError::Exists(dir.join(CA_CERT).display().to_string()));
+    }
+    let ca_pem = fs::read_to_string(home.join(CA_CERT))?;
+    let ca_key = KeyPair::from_pem(&fs::read_to_string(home.join(CA_KEY))?)?;
+    let ca = CertificateParams::from_ca_cert_pem(&ca_pem)?.self_signed(&ca_key)?;
+    fs::create_dir_all(dir)?;
+    fs::set_permissions(dir, fs::Permissions::from_mode(DIR_MODE))?;
+    let server = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let epm = leaf(EPM_NAME, vec![EPM_NAME.into()], server, &ca, &ca_key)?;
+    let client = vec![ExtendedKeyUsagePurpose::ClientAuth];
+    let cell = leaf(cell_id, vec![], client, &ca, &ca_key)?;
+    let files = [
+        (CA_CERT, ca_pem, false),
+        (EPM_CERT, epm.0, false),
+        (EPM_KEY, epm.1, true),
+        (CELL_CERT, cell.0, false),
+        (CELL_KEY, cell.1, true),
+    ];
+    for (name, text, secret) in &files {
+        put(dir, name, text, *secret)?;
+    }
+    Ok(files.iter().map(|f| f.0.to_string()).collect())
+}
+
 pub fn generate(dir: &Path, cell_id: &str) -> Result<Vec<String>, CertError> {
     if dir.join(CA_CERT).exists() {
         return Err(CertError::Exists(dir.join(CA_CERT).display().to_string()));
@@ -209,6 +235,40 @@ mod tests {
         assert!(matches!(generate(&dir, CELL), Err(CertError::Exists(_))));
         assert_eq!(fs::read(dir.join(CA_KEY)).unwrap(), before);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[tokio::test]
+    async fn under_region() {
+        let (home, cell) = (scratch(), scratch());
+        generate(&home, "region-a").unwrap();
+        let names = generate_under(&cell, CELL, &home).unwrap();
+        assert_eq!(names.len(), 5);
+        assert!(!cell.join(CA_KEY).exists());
+        assert_eq!(
+            fs::read(cell.join(CA_CERT)).unwrap(),
+            fs::read(home.join(CA_CERT)).unwrap()
+        );
+        let addr = serve_regional(&home).await;
+        let ca = read(&cell, CA_CERT).unwrap();
+        let pair = (
+            read(&cell, CELL_CERT).unwrap(),
+            read(&cell, CELL_KEY).unwrap(),
+        );
+        let cfg = tls::client_config(&ca, Some((&pair.0, &pair.1))).unwrap();
+        let http = HttpClient::tls(addr, cfg, REGIONAL_NAME, WAIT).unwrap();
+        assert_eq!(http.post(PATH, b"{}".to_vec()).await.unwrap().status, 200);
+        let _ = fs::remove_dir_all(&home);
+        let _ = fs::remove_dir_all(&cell);
+    }
+
+    #[test]
+    fn under_missing_region() {
+        let (home, cell) = (scratch(), scratch());
+        assert!(matches!(
+            generate_under(&cell, CELL, &home),
+            Err(CertError::Io(_))
+        ));
+        assert!(!cell.exists());
     }
 
     #[test]

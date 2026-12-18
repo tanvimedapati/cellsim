@@ -4,9 +4,10 @@ use common::pki::{read, CA_CERT, CELL_CERT, CELL_KEY, REGIONAL_NAME};
 use common::tls;
 use ctl::cell::{lines_of, Cell};
 use ctl::certs;
+use ctl::region::Region;
 use proto::admin::{PolicyChange, TokenReply, TokenReq};
 use proto::policy::{AuthRules, SignedBundle};
-use std::net::{Ipv4Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -15,7 +16,7 @@ const TOKENS_PATH: &str = "/rcp/v1/tokens";
 const POLICY_PATH: &str = "/rcp/v1/policy";
 const ENDPOINTS_PATH: &str = "/rcp/v1/endpoints";
 const USAGE: &str =
-    "usage:\n  ctl certs <config>\n  ctl token <config> <tenant> <group> <count> <ttl_s>\n  ctl policy <config> <tenant> <auth_interval_s>\n  ctl suspend|resume <config> <ep_id>...\n  ctl run <config> steady|register|all <out_dir>\n  ctl cell <config> <out_dir> serve|steady|register|all";
+    "usage:\n  ctl certs <config>\n  ctl token <config> <tenant> <group> <count> <ttl_s>\n  ctl policy <config> <tenant> <auth_interval_s>\n  ctl suspend|resume <config> <ep_id>...\n  ctl run <config> steady|register|all <out_dir>\n  ctl cell <config> <out_dir> serve|steady|register|all\n  ctl region <config> <out_dir> serve";
 
 type Fail = Box<dyn std::error::Error>;
 
@@ -28,7 +29,7 @@ fn regional(cfg: &Settings) -> Result<HttpClient, Fail> {
     let ca = read(&dir, CA_CERT)?;
     let (cert, key) = (read(&dir, CELL_CERT)?, read(&dir, CELL_KEY)?);
     let tls_cfg = tls::client_config(&ca, Some((&cert, &key)))?;
-    let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, cfg.ports.rcp_stub));
+    let addr = cfg.rcp_addr();
     Ok(HttpClient::tls(addr, tls_cfg, REGIONAL_NAME, WAIT)?)
 }
 
@@ -173,6 +174,26 @@ async fn cell(cfg: Settings, config: &Path, rest: &[String]) -> Result<(), Fail>
     Ok(())
 }
 
+async fn region(cfg: Settings, config: &Path, rest: &[String]) -> Result<(), Fail> {
+    let [out, what] = rest else {
+        return Err(USAGE.into());
+    };
+    if what != "serve" {
+        return Err(USAGE.into());
+    }
+    let mut region = Region::new(cfg, config, Path::new(out))?;
+    region.stop_old();
+    region.certs()?;
+    region.start()?;
+    println!("region {} is up, logs go to {out}", region.id());
+    let died = region.watch(stop_signal()).await;
+    region.stop();
+    match died {
+        Some(name) => Err(format!("{name} stopped").into()),
+        None => Ok(()),
+    }
+}
+
 async fn status(cfg: &Settings, action: &str, eps: &[String]) -> Result<(), Fail> {
     if eps.is_empty() {
         return Err(USAGE.into());
@@ -207,7 +228,12 @@ async fn main() -> Result<(), Fail> {
     let cfg = Settings::load(Path::new(config))?;
     match cmd.as_str() {
         "certs" => {
-            let made = certs::generate(&tls_dir(&cfg), &cfg.run.cell_id)?;
+            let made = match &cfg.home {
+                Some(home) => {
+                    certs::generate_under(&tls_dir(&cfg), &cfg.run.cell_id, &tls_dir(home))?
+                }
+                None => certs::generate(&tls_dir(&cfg), &cfg.run.cell_id)?,
+            };
             println!("wrote {} files in {}", made.len(), cfg.tls.dir);
             Ok(())
         }
@@ -215,6 +241,7 @@ async fn main() -> Result<(), Fail> {
         "policy" => policy(&cfg, &args[2..]).await,
         "run" => run(&cfg, &args[2..]).await,
         "cell" => cell(cfg, Path::new(config), &args[2..]).await,
+        "region" => region(cfg, Path::new(config), &args[2..]).await,
         "suspend" | "resume" => status(&cfg, cmd, &args[2..]).await,
         _ => Err(USAGE.into()),
     }

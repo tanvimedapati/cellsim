@@ -1,5 +1,6 @@
 pub mod bus;
 pub mod control;
+pub mod join;
 
 use axum::body::Bytes;
 use axum::extract::State;

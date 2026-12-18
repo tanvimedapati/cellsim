@@ -5,7 +5,6 @@ use common::tls;
 use proto::admin::{PolicyChange, TokenReply, TokenReq};
 use proto::policy::{PeerRule, SignedBundle};
 use std::collections::BTreeMap;
-use std::net::{Ipv4Addr, SocketAddr};
 use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -38,7 +37,7 @@ impl Admin {
         let cert = read(dir, CELL_CERT).map_err(|e| e.to_string())?;
         let key = read(dir, CELL_KEY).map_err(|e| e.to_string())?;
         let tls_cfg = tls::client_config(&ca, Some((&cert, &key))).map_err(|e| format!("{e:?}"))?;
-        let addr = SocketAddr::from((Ipv4Addr::LOCALHOST, cfg.ports.rcp_stub));
+        let addr = cfg.rcp_addr();
         let http =
             HttpClient::tls(addr, tls_cfg, REGIONAL_NAME, WAIT).map_err(|e| e.to_string())?;
         Ok(Self { http })
