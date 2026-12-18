@@ -1,3 +1,4 @@
+use common::metrics::Meter;
 use eki_stub::source::KEY_LEN;
 use eki_stub::wrap::KeyWrapper;
 use hmac::{Hmac, Mac};
@@ -139,6 +140,7 @@ impl KeyVerifier for SoftVerifier {
         }
         let until = now + Duration::from_secs(ttl_s);
         book.sets.insert(set_id.to_string(), Held { keys, until });
+        Meter::new(crate::session::MODULE).key_sets(book.sets.len() as f64);
     }
 
     fn verify(

@@ -80,28 +80,38 @@ pub async fn refusals(plan: &Plan, tokens: &[String]) -> Vec<Option<ErrorCode>> 
     out
 }
 
-async fn works(plan: &Plan, saved: &Saved) -> bool {
+async fn works(plan: &Plan, saved: &Saved) -> Result<(), String> {
     let pair = (saved.cert_pem.as_bytes(), saved.key_pem.as_bytes());
-    let Ok(cfg) = tls::client_config(&plan.ca, Some(pair)) else {
-        return false;
-    };
-    let Ok(link) = Link::open(plan.addr, cfg, EPM_NAME, plan.step_wait).await else {
-        return false;
-    };
+    let cfg = tls::client_config(&plan.ca, Some(pair)).map_err(|e| format!("tls: {e}"))?;
+    let link = Link::open(plan.addr, cfg, EPM_NAME, plan.step_wait)
+        .await
+        .map_err(|e| format!("open: {e}"))?;
     let mut agent = Agent::new(settings_for(plan, &saved.ep_id), link);
-    agent.hello().await.is_ok() && agent.auth_once().await.is_ok()
+    agent.hello().await.map_err(|e| format!("hello: {e}"))?;
+    agent.auth_once().await.map_err(|e| format!("auth: {e}"))?;
+    Ok(())
 }
 
 pub async fn sample_works(plan: &Plan, first: usize, count: usize, total: usize) -> usize {
     let step = (total / count.max(1)).max(1);
     let mut good = 0;
+    let mut first_failure: Option<String> = None;
     for i in 0..count {
         let n = first + (i * step).min(total.saturating_sub(1));
-        if let Some(saved) = store::load(&plan.dir, n) {
-            if works(plan, &saved).await {
-                good += 1;
+        match store::load(&plan.dir, n) {
+            None => {
+                first_failure.get_or_insert(format!("endpoint {n} not saved"));
             }
+            Some(saved) => match works(plan, &saved).await {
+                Ok(()) => good += 1,
+                Err(e) => {
+                    first_failure.get_or_insert(format!("endpoint {n}: {e}"));
+                }
+            },
         }
+    }
+    if let Some(f) = first_failure {
+        println!("sample first failure: {f}");
     }
     good
 }

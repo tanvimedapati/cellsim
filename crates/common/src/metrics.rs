@@ -8,6 +8,7 @@ pub const OPEN_CONNECTIONS: &str = "onedome_open_connections";
 pub const KAUTH_CONSUMED: &str = "onedome_kauth_consumed_total";
 pub const KAUTH_REUSE_REFUSED: &str = "onedome_kauth_reuse_refused_total";
 pub const SIM_ENDPOINTS: &str = "onedome_sim_endpoints";
+pub const KEY_SETS_HELD: &str = "onedome_key_sets_held";
 pub const POLICY_ACK_SECONDS: &str = "onedome_policy_ack_seconds";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -54,6 +55,10 @@ impl Meter {
 
     pub fn endpoints(&self, state: &'static str, n: f64) {
         gauge!(SIM_ENDPOINTS, "module" => self.module, "state" => state).set(n);
+    }
+
+    pub fn key_sets(&self, n: f64) {
+        gauge!(KEY_SETS_HELD, "module" => self.module).set(n);
     }
 
     pub fn kauth_consumed(&self) {
@@ -143,6 +148,7 @@ mod tests {
             REQUEST_SECONDS,
             OPEN_CONNECTIONS,
             KAUTH_CONSUMED,
+            KEY_SETS_HELD,
             KAUTH_REUSE_REFUSED,
             POLICY_ACK_SECONDS,
         ] {

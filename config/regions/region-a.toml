@@ -22,8 +22,8 @@ metrics_sim = 19813
 [db]
 pg_port = 18732
 redis_port = 19130
-cell_db = "cell_veltris"
-rcp_db = "rcp_veltris"
+cell_db = "cell_region_a"
+rcp_db = "rcp_region_a"
 pg_user = "cellsim"
 
 [tls]
