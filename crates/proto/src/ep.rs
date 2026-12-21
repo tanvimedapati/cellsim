@@ -8,6 +8,7 @@ pub enum KeysetReason {
     First,
     Threshold,
     Expired,
+    Lost,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -175,6 +176,9 @@ mod tests {
         });
         rt(EpRequest::KeysetGet {
             reason: KeysetReason::Threshold,
+        });
+        rt(EpRequest::KeysetGet {
+            reason: KeysetReason::Lost,
         });
         rt(EpRequest::Ping {
             tunnels: 2,

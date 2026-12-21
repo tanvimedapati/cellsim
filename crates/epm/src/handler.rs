@@ -15,7 +15,7 @@ use common::metrics::Meter;
 use common::squeeze;
 use cpol::engine::Ctx;
 use proto::admin::EndpointStatus;
-use proto::ep::{EpReply, EpRequest};
+use proto::ep::{EpReply, EpRequest, KeysetReason};
 use proto::error::{ErrorCode, ErrorReply};
 use proto::policy::{Action, DecideReq, Decision, PolicyBundle};
 use proto::regional::{CertReq, PeerReq};
@@ -274,12 +274,26 @@ where
         }
     }
 
-    async fn keyset(&self, ep: &str, rec: &EpRecord, bundle: &PolicyBundle) -> EpReply {
+    async fn keyset(
+        &self,
+        ep: &str,
+        rec: &EpRecord,
+        bundle: &PolicyBundle,
+        reason: KeysetReason,
+    ) -> EpReply {
         let standing = match self.keysets.standing(ep, bundle, (self.clock)()).await {
             Ok(s) => s,
             Err(e) => return EpReply::Error(e),
         };
-        if let Some(denied) = self.gate(ep, rec, bundle, Action::Keyset, standing).await {
+        if reason == KeysetReason::Lost {
+            let open = (standing.0, true);
+            if let Some(denied) = self.gate(ep, rec, bundle, Action::Keyset, open).await {
+                return denied;
+            }
+            if let Err(e) = self.keysets.recover(ep, standing.0).await {
+                return EpReply::Error(e);
+            }
+        } else if let Some(denied) = self.gate(ep, rec, bundle, Action::Keyset, standing).await {
             return denied;
         }
         match self.keysets.issue(ep, &rec.tenant, bundle).await {
@@ -461,7 +475,7 @@ where
                 Some(denied) => denied,
                 None => self.answer(id, &bundle, (&nonce, &set_id, idx, &mac)).await,
             },
-            EpRequest::KeysetGet { .. } => self.keyset(id, &rec, &bundle).await,
+            EpRequest::KeysetGet { reason } => self.keyset(id, &rec, &bundle, reason).await,
             EpRequest::PolicyGet { have_ver, gz } => self.policy_get(&rec, have_ver, gz),
             EpRequest::PolicyAck { ver } => self.policy_ack(id, &rec, ver).await,
             EpRequest::CertRenew { csr } => self.cert(id, &rec, &bundle, &csr).await,
@@ -1049,6 +1063,80 @@ mod tests {
             EpReply::KeysetOk { .. }
         ));
         assert_eq!(stored_sets(&r).await, 2);
+        clean(&r).await;
+    }
+
+    fn lost_req() -> EpRequest {
+        EpRequest::KeysetGet {
+            reason: KeysetReason::Lost,
+        }
+    }
+
+    async fn active_sets(r: &Rig) -> i64 {
+        let q = "SELECT count(*) AS n FROM key_sets WHERE ep_id = $1 AND state = 'active'";
+        let row = sqlx::query(q)
+            .bind(r.ep.as_str())
+            .fetch_one(&r.pool)
+            .await
+            .unwrap();
+        sqlx::Row::get(&row, "n")
+    }
+
+    #[tokio::test]
+    async fn lost_keys() {
+        let r = build(false, Mode::Real).await;
+        let (old, _) = get_set(&r).await;
+        let got = ask(&r, lost_req()).await;
+        let EpReply::KeysetOk { set_id, .. } = got else {
+            panic!("no new set: {got:?}");
+        };
+        assert_ne!(set_id, old);
+        assert_eq!(stored_sets(&r).await, 2);
+        assert_eq!(active_sets(&r).await, 1);
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn lost_keys_audited() {
+        let r = build(false, Mode::Real).await;
+        get_set(&r).await;
+        ask(&r, lost_req()).await;
+        let q = "SELECT count(*) AS n FROM audit WHERE ep_id = $1 AND event = 'keyset.recovered'";
+        let row = sqlx::query(q)
+            .bind(r.ep.as_str())
+            .fetch_one(&r.pool)
+            .await
+            .unwrap();
+        assert_eq!(sqlx::Row::get::<i64, _>(&row, "n"), 1);
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn lost_keys_capped() {
+        let r = build(false, Mode::Real).await;
+        get_set(&r).await;
+        let room = crate::keysets::MAX_SETS_IN_TTL_ON_RECOVERY - 1;
+        for _ in 0..room {
+            assert!(matches!(
+                ask(&r, lost_req()).await,
+                EpReply::KeysetOk { .. }
+            ));
+        }
+        assert_eq!(code(&ask(&r, lost_req()).await), ErrorCode::TooManyKeysets);
+        assert_eq!(active_sets(&r).await, 1);
+        clean(&r).await;
+    }
+
+    #[tokio::test]
+    async fn lost_keys_suspended() {
+        let r = build(false, Mode::Real).await;
+        get_set(&r).await;
+        r.eps
+            .set_status(r.ep.as_str(), EndpointStatus::Suspended)
+            .await
+            .unwrap();
+        assert_eq!(code(&ask(&r, lost_req()).await), ErrorCode::Suspended);
+        assert_eq!(active_sets(&r).await, 1);
         clean(&r).await;
     }
 

@@ -9,6 +9,9 @@ use proto::regional::KeysetReq;
 use time::format_description::well_known::Rfc3339;
 use time::OffsetDateTime;
 
+pub const MAX_SETS_IN_TTL_ON_RECOVERY: u32 = 4;
+const KEYSET_RECOVERED: &str = "keyset.recovered";
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Issued {
     pub set_id: String,
@@ -69,6 +72,25 @@ where
             cell_id: cell_id.into(),
             wrapper: KeyWrapper::new(cell_kek),
         }
+    }
+
+    pub async fn recover(&self, ep_id: &str, sets_in_ttl: u32) -> Result<u32, ErrorReply> {
+        if sets_in_ttl >= MAX_SETS_IN_TTL_ON_RECOVERY {
+            return Err(ErrorReply::new(
+                ErrorCode::TooManyKeysets,
+                "too many key sets lately, try again later",
+            ));
+        }
+        let voided = self
+            .ledger
+            .lose_active(ep_id)
+            .await
+            .map_err(|e| down(&e.0))?;
+        self.ledger
+            .audit(ep_id, KEYSET_RECOVERED, &voided.to_string())
+            .await
+            .map_err(|e| down(&e.0))?;
+        Ok(voided)
     }
 
     pub async fn standing(

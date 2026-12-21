@@ -481,3 +481,19 @@ async fn push_suspend() {
     ));
     clean(&c).await;
 }
+
+#[tokio::test]
+async fn restart_loses_keys() {
+    common::metrics::testing::handle();
+    let c = start_cell().await;
+    let (mut a, cfg) = enroll_with(&c).await;
+    a.run(1).await.unwrap();
+    assert_eq!(a.stats.recovered, 0);
+    let link = Link::open(c.addr, cfg, SERVER_NAME, WAIT).await.unwrap();
+    let mut again = Agent::new(agent_settings(&c), link);
+    again.run(1).await.unwrap();
+    assert_eq!(again.stats.recovered, 1);
+    assert_eq!(again.stats.ok, 1);
+    assert_eq!(again.stats.failed, 0);
+    clean(&c).await;
+}

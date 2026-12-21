@@ -49,6 +49,7 @@ pub struct Stats {
     pub ok: u64,
     pub failed: u64,
     pub keysets: u64,
+    pub recovered: u64,
     pub pings: u64,
     pub out_of_keys: u64,
     pub policy_acks: u64,
@@ -470,9 +471,22 @@ impl Agent {
     }
 
     pub async fn keyset(&mut self, reason: KeysetReason) -> Result<(), AgentError> {
-        let reply = self
+        let mut reply = self
             .ask(recorder::KEYSET, EpRequest::KeysetGet { reason })
             .await?;
+        let held_elsewhere =
+            matches!(&reply, EpReply::Error(e) if e.code == ErrorCode::TooManyKeysets);
+        if reason == KeysetReason::First && held_elsewhere {
+            reply = self
+                .ask(
+                    recorder::KEYSET,
+                    EpRequest::KeysetGet {
+                        reason: KeysetReason::Lost,
+                    },
+                )
+                .await?;
+            self.stats.recovered += 1;
+        }
         let EpReply::KeysetOk {
             set_id,
             expires_at,

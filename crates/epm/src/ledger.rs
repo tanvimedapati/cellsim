@@ -52,6 +52,8 @@ pub trait KeyLedger {
         set_id: &str,
     ) -> impl Future<Output = Result<bool, LedgerError>> + Send;
 
+    fn lose_active(&self, ep_id: &str) -> impl Future<Output = Result<u32, LedgerError>> + Send;
+
     fn sets_since(
         &self,
         ep_id: &str,
@@ -185,6 +187,17 @@ impl KeyLedger for PgLedger {
         .fetch_optional(&self.pool)
         .await?;
         Ok(hit.is_some())
+    }
+
+    async fn lose_active(&self, ep_id: &str) -> Result<u32, LedgerError> {
+        let hit = sqlx::query(
+            "UPDATE key_sets SET state = 'lost' WHERE ep_id = $1 \
+             AND state = 'active' AND expires_at > now() RETURNING 1",
+        )
+        .bind(ep_id)
+        .fetch_all(&self.pool)
+        .await?;
+        Ok(hit.len() as u32)
     }
 
     async fn keys_left(&self, set_id: &str) -> Result<u32, LedgerError> {
@@ -454,6 +467,23 @@ mod tests {
             f.led.consume(&f.set, 0).await.unwrap(),
             Consumed::SetExpired
         );
+        clean(&f).await;
+    }
+
+    #[tokio::test]
+    async fn lose_all_active() {
+        let f = fix().await;
+        assert_eq!(f.led.lose_active(&f.ep).await.unwrap(), 1);
+        assert!(!f.led.latest_set(&f.ep).await.unwrap().unwrap().active);
+        assert_eq!(f.led.lose_active(&f.ep).await.unwrap(), 0);
+        clean(&f).await;
+    }
+
+    #[tokio::test]
+    async fn lose_only_theirs() {
+        let f = fix().await;
+        assert_eq!(f.led.lose_active("someone-else").await.unwrap(), 0);
+        assert!(f.led.latest_set(&f.ep).await.unwrap().unwrap().active);
         clean(&f).await;
     }
 
