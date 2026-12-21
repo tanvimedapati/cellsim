@@ -12,7 +12,7 @@ use proto::regional::CellInfo;
 use rcp_stub::api::{router, App};
 use rcp_stub::ca::TestCa;
 use rcp_stub::cells::{CellRouter, Connect};
-use rcp_stub::control::{Control, ControlError, ControlSender};
+use rcp_stub::control::{queue_file, Control, ControlError, ControlSender};
 use rcp_stub::peers::Peers;
 use rcp_stub::policy::{PolicyAuthor, FIRST_VER};
 use rcp_stub::registrar::Registrar;
@@ -58,11 +58,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ca_pem = read(dir, CA_CERT)?;
     let pair = (read(dir, REGIONAL_CERT)?, read(dir, REGIONAL_KEY)?);
     let to_cell = tls::client_config(&ca_pem, Some((&pair.0, &pair.1)))?;
+    let keep_dir = cfg
+        .run
+        .region_id
+        .as_ref()
+        .map(|_| std::path::PathBuf::from(&cfg.run.data_dir));
     let connect: Connect = Box::new(move |at| {
         let addr: SocketAddr = at.parse().map_err(|_| ControlError::Address)?;
         let client = HttpClient::tls(addr, to_cell.clone(), EPM_NAME, CONTROL_WAIT)
             .map_err(|_| ControlError::Address)?;
-        let sender = ControlSender::start(client, CONTROL_RETRY, clock() * MS_PER_S);
+        let keep = keep_dir.as_ref().map(|d| queue_file(d, at));
+        let sender = ControlSender::start(client, CONTROL_RETRY, clock() * MS_PER_S, keep);
         Ok(Box::new(sender) as Box<dyn Control>)
     });
     let cells = if cfg.run.region_id.is_some() {
