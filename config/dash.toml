@@ -18,6 +18,29 @@ addr = "127.0.0.1:19800"
 tls_dir = "/home/ubuntu/cell-sim-run/global/tls"
 wait_s = 10
 
+[dash.resize]
+ctl = "/home/ubuntu/cell-sim/target/release/ctl"
+workdir = "/home/ubuntu/cell-sim"
+state_dir = "/home/ubuntu/cell-sim-run/resize"
+cooldown_s = 300
+ready_timeout_s = 120
+poll_ms = 2000
+
+[[size]]
+name = "small"
+capacity = 100
+instances = 1
+
+[[size]]
+name = "medium"
+capacity = 300
+instances = 1
+
+[[size]]
+name = "large"
+capacity = 1000
+instances = 2
+
 [[cell]]
 name = "Large"
 id = "veltris"

@@ -83,6 +83,30 @@ function Tenants({ pickTenant, canWrite }) {
   </>
 }
 
+function CellSize({ canWrite }) {
+  const { data: d, error } = useData('/tenant/cell', 2000)
+  const [note, setNote] = useState(null)
+  const [to, setTo] = useState('')
+  if (!d) return <Empty text={missing(error) || 'Loading'} />
+  const job = d.job, running = job && job.state === 'running'
+  const fits = s => d.committed <= s.capacity
+  const apply = async () => {
+    if (!window.confirm(`Resize ${d.cell} from ${d.size} to ${to}? The cell restarts and its endpoints are refused for about 15 seconds. Their data is kept.`)) return
+    try { await post('/tenant/resize', { size: to }); setNote({ text: `Resizing to ${to}` }) } catch (e) { setNote({ bad: true, text: e.message }) }
+  }
+  return <>
+    <Strip items={[['Cell', d.cell], ['Size', d.size], ['Capacity', n(d.capacity), 'endpoints'], ['In use', n(d.committed), 'endpoints']]} />
+    <Section title="Change the cell size" note="A bigger cell holds more endpoints. A smaller one is allowed only when your endpoints fit in it. The cell restarts and keeps its data. A cell can be resized once every few minutes.">
+      <div className="row-actions">
+        <label>New size<select value={to} onChange={e => setTo(e.target.value)}><option value="">Choose</option>{d.sizes.filter(s => s.name !== d.size).map(s => <option key={s.name} value={s.name} disabled={!fits(s)}>{s.name}, {n(s.capacity)} endpoints{fits(s) ? '' : ', too small for ' + n(d.committed)}</option>)}</select></label>
+        <button disabled={!canWrite || !to || running} onClick={apply}>Resize</button>
+      </div>
+      {job && <Notice note={{ bad: job.state === 'failed', text: `${job.from} to ${job.to}: ${job.state}. ${job.note}` }} />}
+      <Notice note={note} />
+    </Section>
+  </>
+}
+
 function TSummary({ base, q }) {
   const scope = useScope()
   const { data: d, error } = useData(`${base}/summary?${q}`)
@@ -408,7 +432,7 @@ function AdminAudit() {
 function App() {
   const [who, setWho] = useState(() => { const s = session(); return s?.role === 'admin' || s?.role === 'viewer' || s?.role === 'tenant' ? s : null })
   const admin = who && who.role !== 'tenant'
-  const tabs = admin ? ['overview', 'tenants', 'cells', 'enrolment', 'operations', 'audit'] : who?.role === 'tenant' ? ['summary', 'endpoints', 'enrolment', 'policy', 'activity'] : ['summary', 'endpoints', 'policy', 'activity']
+  const tabs = admin ? ['overview', 'tenants', 'cells', 'enrolment', 'operations', 'audit'] : who?.role === 'tenant' ? ['summary', 'endpoints', 'enrolment', 'cell', 'policy', 'activity'] : ['summary', 'endpoints', 'policy', 'activity']
   const [tab, setTab] = useState(tabs[0])
   const [tenant, setTenant] = useState('')
   if (!who) return <Login title="Console" console="dash" onDone={s => { setWho(s); setTab(s.role === 'tenant' ? 'summary' : 'overview') }} />
@@ -416,7 +440,7 @@ function App() {
   const canWrite = who.role === 'admin'
   const pick = t => { setTenant(t); setTab('tenants') }
   let body
-  if (!admin) body = cur === 'summary' ? <TSummary base="/tenant" q="" /> : cur === 'endpoints' ? <TEndpoints base="/tenant" canWrite={false} /> : cur === 'enrolment' ? <Enrolment canWrite tenantMode /> : cur === 'policy' ? <TPolicy base="/tenant" canWrite={who.role === 'tenant'} /> : <TActivity base="/tenant" />
+  if (!admin) body = cur === 'summary' ? <TSummary base="/tenant" q="" /> : cur === 'endpoints' ? <TEndpoints base="/tenant" canWrite={false} /> : cur === 'enrolment' ? <Enrolment canWrite tenantMode /> : cur === 'cell' ? <CellSize canWrite={who.role === 'tenant'} /> : cur === 'policy' ? <TPolicy base="/tenant" canWrite={who.role === 'tenant'} /> : <TActivity base="/tenant" />
   else if (cur === 'overview') body = <Overview />
   else if (cur === 'tenants') body = tenant ? <TenantDetail tenant={tenant} canWrite={canWrite} back={() => setTenant('')} /> : <Tenants pickTenant={setTenant} canWrite={canWrite} />
   else if (cur === 'cells') body = <Cells />

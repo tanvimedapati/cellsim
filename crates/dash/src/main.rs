@@ -3,6 +3,7 @@ mod global;
 mod http;
 mod probe;
 mod prom;
+mod resize;
 mod trace;
 
 use auth::{gate, Gate, Need, Refused, Sessions, User, Who};
@@ -75,6 +76,7 @@ struct DashCfg {
     event_bucket_s: i64,
     token_ttl_s: u64,
     global: Option<global::GlobalCfg>,
+    resize: Option<resize::ResizeCfg>,
 }
 
 #[derive(Deserialize)]
@@ -91,20 +93,54 @@ struct DashFile {
     dash: DashCfg,
     cell: Vec<CellCfg>,
     user: Vec<User>,
+    #[serde(default)]
+    size: Vec<resize::SizeCfg>,
 }
 
 struct Cell {
     name: String,
     id: String,
-    size: String,
-    capacity: i64,
+    config: String,
+    live: std::sync::RwLock<resize::Live>,
     sim: Settings,
     pool: PgPool,
     region: Option<String>,
 }
 
+impl Cell {
+    fn size(&self) -> String {
+        self.live
+            .read()
+            .map_or_else(|e| e.into_inner().size.clone(), |l| l.size.clone())
+    }
+
+    fn capacity(&self) -> i64 {
+        self.live
+            .read()
+            .map_or_else(|e| e.into_inner().capacity, |l| l.capacity)
+    }
+
+    fn instances(&self) -> u8 {
+        self.live
+            .read()
+            .map_or_else(|e| e.into_inner().instances, |l| l.instances)
+    }
+
+    fn set_live(&self, to: &resize::SizeCfg) {
+        let mut l = self.live.write().unwrap_or_else(|e| e.into_inner());
+        *l = resize::Live {
+            size: to.name.clone(),
+            capacity: to.capacity,
+            instances: to.instances,
+        };
+    }
+}
+
 struct App {
     cells: Vec<Cell>,
+    sizes: Vec<resize::SizeCfg>,
+    jobs: std::sync::Mutex<BTreeMap<String, resize::Job>>,
+    saved: std::sync::Mutex<resize::Saved>,
     global: Option<global::Global>,
     cfg: DashCfg,
     sessions: Arc<Sessions>,
@@ -332,7 +368,7 @@ async fn health(a: &App, c: &Cell) -> Vec<probe::Part> {
     let p = &c.sim.ports;
     let wait = Duration::from_millis(a.cfg.probe_timeout_ms);
     let local = "127.0.0.1".to_string();
-    let n = c.sim.run.epm_instances;
+    let n = c.instances();
     let mut list: Vec<(String, String, u16)> = Vec::new();
     if n > 1 {
         for i in 1..=n {
@@ -504,8 +540,8 @@ async fn cell_cards(a: &App) -> Result<Vec<Value>, StatusCode> {
         .await
         .unwrap_or_default();
         let names: Vec<Value> = tenants.iter().map(|t| t["tenant"].clone()).collect();
-        let free = (c.capacity - a.committed(c).await).max(0);
-        out.push(json!({"name": c.name, "region": c.region, "size": c.size, "capacity": c.capacity, "free": free, "instances": c.sim.run.epm_instances, "mode": c.sim.session.mode, "addr": format!("{}:{}", c.sim.run.epm_host, c.sim.ports.epm_https),
+        let free = (c.capacity() - a.committed(c).await).max(0);
+        out.push(json!({"name": c.name, "region": c.region, "size": c.size(), "capacity": c.capacity(), "free": free, "instances": c.instances(), "mode": c.sim.session.mode, "addr": format!("{}:{}", c.sim.run.epm_host, c.sim.ports.epm_https),
             "endpoints": e, "keys": k, "parts": parts, "up": parts.iter().all(|p| p.up), "tenants": names}));
     }
     Ok(out)
@@ -944,7 +980,7 @@ async fn t_summary(
     Ok(raw(format!(
         r#"{{"tenant":"{t}","cell":"{}","size":"{}","counts":{counts},"policy":{policy},"events":{ev},"keys":{keys},"seen":{},"versions":{}}}"#,
         c.name,
-        c.size,
+        c.size(),
         json!(seen),
         json!(vers)
     )))
@@ -1420,7 +1456,7 @@ async fn roomiest<'a>(a: &'a App, region: &str, want: usize) -> Option<&'a Cell>
         .iter()
         .filter(|c| c.region.as_deref() == Some(region))
     {
-        let free = (c.capacity - a.committed(c).await).max(0);
+        let free = (c.capacity() - a.committed(c).await).max(0);
         if free >= want as i64 && best.is_none_or(|(_, f)| free > f) {
             best = Some((c, free));
         }
@@ -1563,7 +1599,7 @@ async fn provision(
 }
 
 async fn room(a: &App, c: &Cell, want: usize) -> Result<(), Fail> {
-    let free = (c.capacity - a.committed(c).await).max(0);
+    let free = (c.capacity() - a.committed(c).await).max(0);
     if want as i64 > free {
         return Err(refuse(
             StatusCode::BAD_REQUEST,
@@ -1830,6 +1866,203 @@ async fn pool(s: &Settings) -> PgPool {
         .connect_lazy_with(opts)
 }
 
+#[derive(Deserialize)]
+struct ResizeIn {
+    size: String,
+}
+
+fn unix_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs())
+}
+
+fn job_json(a: &App, id: &str) -> Value {
+    let jobs = a.jobs.lock().unwrap_or_else(|e| e.into_inner());
+    jobs.get(id).map_or(Value::Null, |j| json!(j))
+}
+
+async fn begin_resize(a: &Shared, c: &Cell, w: &Who, to: &str) -> Result<Json<Value>, Fail> {
+    let cfg = a
+        .cfg
+        .resize
+        .clone()
+        .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "resize is not set up"))?;
+    let from = c.size();
+    let committed = a.committed(c).await;
+    let last = a
+        .saved
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .last
+        .get(&c.id)
+        .copied();
+    let target = {
+        let mut jobs = a.jobs.lock().unwrap_or_else(|e| e.into_inner());
+        let busy = jobs.get(&c.id).is_some_and(|j| j.state == resize::RUNNING);
+        let target = resize::plan(&resize::Ask {
+            sizes: &a.sizes,
+            from: &from,
+            to,
+            committed,
+            busy,
+            last,
+            now: unix_s(),
+            cooldown_s: cfg.cooldown_s,
+        })
+        .map_err(|e| refuse(StatusCode::BAD_REQUEST, e))?;
+        jobs.insert(
+            c.id.clone(),
+            resize::Job {
+                cell: c.name.clone(),
+                from: from.clone(),
+                to: target.name.clone(),
+                state: resize::RUNNING,
+                note: "stopping the cell".into(),
+                started: unix_s(),
+                ended: None,
+            },
+        );
+        target
+    };
+    note(c, w, "cell.resize", &format!("{from} to {}", target.name)).await;
+    let (app, id) = (a.clone(), c.id.clone());
+    tokio::spawn(async move { carry_out(app, id, target, cfg).await });
+    done(json!({"job": job_json(a, &c.id)}))
+}
+
+fn progress(a: &App, id: &str, state: &'static str, text: &str) {
+    let mut jobs = a.jobs.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(j) = jobs.get_mut(id) {
+        j.state = state;
+        j.note = text.to_string();
+        if state != resize::RUNNING {
+            j.ended = Some(unix_s());
+        }
+    }
+}
+
+async fn carry_out(a: Shared, id: String, target: resize::SizeCfg, cfg: resize::ResizeCfg) {
+    let Some(c) = a.cells.iter().find(|c| c.id == id) else {
+        return;
+    };
+    let before = resize::SizeCfg {
+        name: c.size(),
+        capacity: c.capacity(),
+        instances: c.instances(),
+    };
+    let spec = resize::Spec {
+        ctl: cfg.ctl.clone(),
+        workdir: cfg.workdir.clone(),
+        config: c.config.clone(),
+        data_dir: c.sim.run.data_dir.clone(),
+        log: std::path::PathBuf::from(&cfg.state_dir).join(format!("resize-{id}.log")),
+    };
+    let path = std::path::PathBuf::from(&cfg.workdir).join(&c.config);
+    let result = switch(&a, c, &spec, &path, &target, &cfg).await;
+    match result {
+        Ok(()) => {
+            {
+                let mut s = a.saved.lock().unwrap_or_else(|e| e.into_inner());
+                s.sizes.insert(id.clone(), target.name.clone());
+                s.last.insert(id.clone(), unix_s());
+                resize::save(&cfg, &s);
+            }
+            progress(&a, &id, resize::DONE, "the cell is back with its new size");
+        }
+        Err(e) => {
+            progress(
+                &a,
+                &id,
+                resize::RUNNING,
+                "failed, putting the old size back",
+            );
+            let back = switch(&a, c, &spec, &path, &before, &cfg).await;
+            let tail = back
+                .err()
+                .map_or(String::new(), |b| format!(" ; old size not back: {b}"));
+            progress(&a, &id, resize::FAILED, &format!("{e}{tail}"));
+        }
+    }
+}
+
+async fn switch(
+    a: &Shared,
+    c: &Cell,
+    spec: &resize::Spec,
+    path: &std::path::Path,
+    to: &resize::SizeCfg,
+    cfg: &resize::ResizeCfg,
+) -> Result<(), String> {
+    let text = std::fs::read_to_string(path).map_err(|e| format!("cell config: {e}"))?;
+    let edited = resize::set_instances(&text, to.instances)
+        .ok_or_else(|| format!("{} has no {} line", spec.config, resize::INSTANCES_KEY))?;
+    resize::down(spec).await?;
+    let tmp = path.with_extension("toml.tmp");
+    std::fs::write(&tmp, edited).map_err(|e| format!("cell config: {e}"))?;
+    std::fs::rename(&tmp, path).map_err(|e| format!("cell config: {e}"))?;
+    progress(a, &c.id, resize::RUNNING, "starting the cell");
+    c.set_live(to);
+    resize::resume(spec).await?;
+    let up = resize::wait_up(
+        Duration::from_secs(cfg.ready_timeout_s),
+        Duration::from_millis(cfg.poll_ms),
+        || async { health(a, c).await.iter().all(|p| p.up) },
+    )
+    .await;
+    if up {
+        Ok(())
+    } else {
+        Err(format!(
+            "the cell was not up after {} s",
+            cfg.ready_timeout_s
+        ))
+    }
+}
+
+async fn tenant_resize(
+    State(a): State<Shared>,
+    Extension(w): Extension<Who>,
+    Json(b): Json<ResizeIn>,
+) -> Result<Json<Value>, Fail> {
+    let c = t_cell(&a, &w.tenant)
+        .await
+        .map_err(|e| refuse(e, "no cell for this tenant"))?;
+    begin_resize(&a, c, &w, &b.size).await
+}
+
+async fn tenant_cell(
+    State(a): State<Shared>,
+    Extension(w): Extension<Who>,
+) -> Result<Json<Value>, Fail> {
+    let c = t_cell(&a, &w.tenant)
+        .await
+        .map_err(|e| refuse(e, "no cell for this tenant"))?;
+    let committed = a.committed(c).await;
+    done(json!({
+        "cell": c.name,
+        "size": c.size(),
+        "capacity": c.capacity(),
+        "committed": committed,
+        "sizes": a.sizes,
+        "job": job_json(&a, &c.id),
+    }))
+}
+
+async fn admin_resize(
+    State(a): State<Shared>,
+    Extension(w): Extension<Who>,
+    Path(id): Path<String>,
+    Json(b): Json<ResizeIn>,
+) -> Result<Json<Value>, Fail> {
+    let c = a
+        .cells
+        .iter()
+        .find(|c| c.id == id)
+        .ok_or_else(|| refuse(StatusCode::NOT_FOUND, "no such cell"))?;
+    begin_resize(&a, c, &w, &b.size).await
+}
+
 fn tenant_routes() -> Router<Shared> {
     Router::new()
         .route("/summary", get(t_summary))
@@ -1853,15 +2086,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         file.user,
         Duration::from_secs(file.dash.session_ttl_s),
     ));
+    let saved = file
+        .dash
+        .resize
+        .as_ref()
+        .map(resize::load)
+        .unwrap_or_default();
     let mut cells = Vec::new();
     for c in &file.cell {
         let sim = Settings::load(FsPath::new(&c.sim))?;
         let p = pool(&sim).await;
+        let kept = saved
+            .sizes
+            .get(&c.id)
+            .and_then(|n| file.size.iter().find(|s| &s.name == n));
+        let live = kept.map_or(
+            resize::Live {
+                size: c.size.clone(),
+                capacity: c.capacity,
+                instances: sim.run.epm_instances,
+            },
+            |k| resize::Live {
+                size: k.name.clone(),
+                capacity: k.capacity,
+                instances: k.instances,
+            },
+        );
         cells.push(Cell {
             name: c.name.clone(),
             id: c.id.clone(),
-            size: c.size.clone(),
-            capacity: c.capacity,
+            config: c.sim.clone(),
+            live: std::sync::RwLock::new(live),
             region: sim.home.as_ref().and_then(|h| h.run.region_id.clone()),
             sim,
             pool: p,
@@ -1876,6 +2131,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .transpose()?;
     let app = Arc::new(App {
         cells,
+        sizes: file.size,
+        jobs: std::sync::Mutex::new(BTreeMap::new()),
+        saved: std::sync::Mutex::new(saved),
         global,
         cfg: file.dash,
         sessions: sessions.clone(),
@@ -1910,6 +2168,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/preregister/{pre}/start", post(preregister_start))
         .route("/preregister/{pre}/credential", post(admin_credential))
         .route("/act", post(act))
+        .route("/cells/{id}/resize", post(admin_resize))
         .route("/policy", post(publish_policy))
         .route("/base-policy", get(base_policy_route))
         .route("/fleets/{id}", delete(stop_fleet))
@@ -1921,6 +2180,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/enrolments", get(tenant_enrolments))
         .route("/enrolments/{pre}/credential", post(tenant_credential))
         .route("/enrolments/{pre}/start", post(tenant_start))
+        .route("/cell", get(tenant_cell))
+        .route("/resize", post(tenant_resize))
         .layer(g(Need::DashTenant));
     let eki = Router::new()
         .route("/overview", get(eki_overview))

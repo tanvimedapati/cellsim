@@ -24,6 +24,7 @@ const STOP_WAIT: Duration = Duration::from_secs(2);
 const SAMPLE_EVERY: Duration = Duration::from_secs(60);
 const METRICS_WAIT: Duration = Duration::from_secs(5);
 const PIDS_FILE: &str = "pids";
+const SELF_TAG: &str = "ctl";
 const OLD_DIR: &str = "old";
 const ROTATED: [&str; 2] = ["fleet", "reg"];
 const TRUNCATE: &str =
@@ -204,6 +205,8 @@ impl Cell {
     pub fn start(&mut self) -> Result<(), Fail> {
         std::fs::copy(&self.config, self.out.join("config.toml"))?;
         self.sync_home()?;
+        let mut pids = OpenOptions::new().append(true).open(self.pids())?;
+        writeln!(pids, "{SELF_TAG} {}", std::process::id())?;
         let own = self.cfg.home.is_none();
         for p in PROGRAMS.iter().filter(|p| own || !REGIONAL.contains(p)) {
             self.spawn(p, p, None)?;
