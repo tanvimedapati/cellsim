@@ -1,13 +1,15 @@
 #!/bin/bash
 set -u
 NAME=${1:?usage: deploy/run-checks.sh <run_name>}
-ROOT=/home/ubuntu/cell-sim
-RUN=/home/ubuntu/cell-sim-run/lab-1k
+ROOT=${CELLSIM_HOME:-$(cd "$(dirname "$0")/.." && pwd)}
+RUN=${CELLSIM_RUN:-$HOME/cell-sim-run}/lab-1k
+PG_PORT=${PG_PORT:-18732}
+REDIS_PORT=${REDIS_PORT:-18733}
 CFG=${CFG:-config/lab-1k.toml}
 OUT=$ROOT/results/$NAME
 BIN=$ROOT/target/release
-PG="psql -h 127.0.0.1 -p 18732 -U cellsim cell"
-REDIS="redis-cli -p 18733"
+PG="psql -h 127.0.0.1 -p $PG_PORT -U cellsim cell"
+REDIS="redis-cli -p $REDIS_PORT"
 SAMPLE_EVERY=60
 PORTS="18711 18712 18713 18714 18715 18716"
 cd "$ROOT" || exit 1

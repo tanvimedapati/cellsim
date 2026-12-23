@@ -15,13 +15,13 @@ token_ttl_s = 14400
 
 [dash.global]
 addr = "127.0.0.1:19800"
-tls_dir = "/home/ubuntu/cell-sim-run/global/tls"
+tls_dir = "${CELLSIM_RUN:-/home/ubuntu/cell-sim-run}/global/tls"
 wait_s = 10
 
 [dash.resize]
-ctl = "/home/ubuntu/cell-sim/target/release/ctl"
-workdir = "/home/ubuntu/cell-sim"
-state_dir = "/home/ubuntu/cell-sim-run/resize"
+ctl = "${CELLSIM_HOME:-/home/ubuntu/cell-sim}/target/release/ctl"
+workdir = "${CELLSIM_HOME:-/home/ubuntu/cell-sim}"
+state_dir = "${CELLSIM_RUN:-/home/ubuntu/cell-sim-run}/resize"
 cooldown_s = 300
 ready_timeout_s = 120
 poll_ms = 2000

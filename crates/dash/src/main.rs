@@ -2075,7 +2075,8 @@ fn tenant_routes() -> Router<Shared> {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args().nth(1).ok_or("usage: dash <dash.toml>")?;
-    let mut file: DashFile = toml::from_str(&std::fs::read_to_string(&path)?)?;
+    let mut file: DashFile =
+        toml::from_str(&common::expand::env_in(&std::fs::read_to_string(&path)?)?)?;
     if let Some(t) = std::env::var(FLEETD_TOKEN_ENV)
         .ok()
         .filter(|t| !t.is_empty())

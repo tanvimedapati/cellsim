@@ -691,6 +691,7 @@ name = "fleetd"
 version = "0.1.0"
 dependencies = [
  "axum",
+ "common",
  "serde",
  "serde_json",
  "tokio",

@@ -1,6 +1,6 @@
 [run]
 cell_id = "cell-wavelabs"
-data_dir = "/home/ubuntu/cell-sim-run/cells/wavelabs"
+data_dir = "${CELLSIM_RUN:-/home/ubuntu/cell-sim-run}/cells/wavelabs"
 epm_host = "172.16.6.43"
 epm_instances = 1
 
@@ -19,14 +19,14 @@ metrics_eki = 19215
 metrics_sim = 19216
 
 [db]
-pg_port = 18732
-redis_port = 19230
+pg_port = ${PG_PORT:-18732}
+redis_port = ${REDIS_PORT:-19230}
 cell_db = "cell_wavelabs"
 rcp_db = "rcp_wavelabs"
 pg_user = "cellsim"
 
 [tls]
-dir = "/home/ubuntu/cell-sim-run/cells/wavelabs/tls"
+dir = "${CELLSIM_RUN:-/home/ubuntu/cell-sim-run}/cells/wavelabs/tls"
 client_cert_days = 1
 
 [auth]
@@ -99,5 +99,5 @@ endpoints = 100
 tenant = "wavelabs"
 
 [region]
-config = "/home/ubuntu/cell-sim/config/regions/region-a.toml"
+config = "${CELLSIM_HOME:-/home/ubuntu/cell-sim}/config/regions/region-a.toml"
 rejoin_s = 10

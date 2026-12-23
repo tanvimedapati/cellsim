@@ -360,7 +360,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args()
         .nth(1)
         .ok_or("usage: fleetd <fleetd.toml>")?;
-    let mut cfg: Cfg = toml::from_str(&std::fs::read_to_string(path)?)?;
+    let mut cfg: Cfg = toml::from_str(&common::expand::env_in(&std::fs::read_to_string(path)?)?)?;
     if let Some(t) = std::env::var(TOKEN_ENV).ok().filter(|t| !t.is_empty()) {
         cfg.fleetd.token = t;
     }

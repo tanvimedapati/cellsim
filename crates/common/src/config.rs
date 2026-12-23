@@ -259,6 +259,8 @@ pub enum ConfigError {
     Read(String, std::io::Error),
     #[error("bad settings in {0}: {1}")]
     Parse(String, toml::de::Error),
+    #[error("bad settings in {0}: {1}")]
+    Expand(String, String),
 }
 
 impl Settings {
@@ -277,7 +279,9 @@ impl Settings {
     }
 
     pub fn parse(text: &str, name: &str) -> Result<Self, ConfigError> {
-        toml::from_str(text).map_err(|e| ConfigError::Parse(name.to_string(), e))
+        let text =
+            crate::expand::env_in(text).map_err(|e| ConfigError::Expand(name.to_string(), e))?;
+        toml::from_str(&text).map_err(|e| ConfigError::Parse(name.to_string(), e))
     }
 
     pub fn load(path: &Path) -> Result<Self, ConfigError> {

@@ -1,6 +1,7 @@
 pub mod addr;
 pub mod client;
 pub mod config;
+pub mod expand;
 pub mod ids;
 pub mod metrics;
 pub mod pki;

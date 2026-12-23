@@ -1,6 +1,6 @@
 [run]
 cell_id = "region-a"
-data_dir = "/home/ubuntu/cell-sim-run/regions/region-a"
+data_dir = "${CELLSIM_RUN:-/home/ubuntu/cell-sim-run}/regions/region-a"
 epm_host = "172.16.6.43"
 epm_instances = 2
 region_id = "region-a"
@@ -20,14 +20,14 @@ metrics_eki = 19812
 metrics_sim = 19813
 
 [db]
-pg_port = 18732
-redis_port = 19130
+pg_port = ${PG_PORT:-18732}
+redis_port = ${REDIS_PORT:-19130}
 cell_db = "cell_region_a"
 rcp_db = "rcp_region_a"
 pg_user = "cellsim"
 
 [tls]
-dir = "/home/ubuntu/cell-sim-run/regions/region-a/tls"
+dir = "${CELLSIM_RUN:-/home/ubuntu/cell-sim-run}/regions/region-a/tls"
 client_cert_days = 1
 
 [auth]

@@ -44,7 +44,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args()
         .nth(1)
         .unwrap_or_else(|| DEFAULT_CONFIG.to_string());
-    let cfg: Config = toml::from_str(&std::fs::read_to_string(&path)?)?;
+    let cfg: Config = toml::from_str(&common::expand::env_in(&std::fs::read_to_string(&path)?)?)?;
     let tls = acceptor(
         Path::new(&cfg.tls_dir),
         CA_CERT,

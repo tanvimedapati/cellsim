@@ -1,6 +1,6 @@
 [run]
 cell_id = "cell-1"
-data_dir = "/home/ubuntu/cell-sim-run/lab-1k"
+data_dir = "${CELLSIM_RUN:-/home/ubuntu/cell-sim-run}/lab-1k"
 epm_host = "172.16.6.43"
 epm_instances = 2
 
@@ -19,14 +19,14 @@ metrics_eki = 18715
 metrics_sim = 18716
 
 [db]
-pg_port = 18732
-redis_port = 18733
+pg_port = ${PG_PORT:-18732}
+redis_port = ${REDIS_PORT:-18733}
 cell_db = "cell"
 rcp_db = "rcp"
 pg_user = "cellsim"
 
 [tls]
-dir = "/home/ubuntu/cell-sim-run/lab-1k/tls"
+dir = "${CELLSIM_RUN:-/home/ubuntu/cell-sim-run}/lab-1k/tls"
 client_cert_days = 1
 
 [auth]

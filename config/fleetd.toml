@@ -1,8 +1,8 @@
 [fleetd]
 listen = "127.0.0.1:18900"
 token = "change-me-fleet"
-bin = "/home/ubuntu/sim-ep-run/bin/sim-ep"
-work = "/home/ubuntu/sim-ep-run/fleets"
+bin = "${SIMEP_RUN:-/home/ubuntu/sim-ep-run}/bin/sim-ep"
+work = "${SIMEP_RUN:-/home/ubuntu/sim-ep-run}/fleets"
 open_files = 65536
 duration_s = 2592000
 metrics_base = 19500
@@ -10,12 +10,12 @@ max_fleet = 5000
 
 [[cell]]
 id = "veltris"
-config = "/home/ubuntu/sim-ep-run/cells/veltris.toml"
+config = "${SIMEP_RUN:-/home/ubuntu/sim-ep-run}/cells/veltris.toml"
 
 [[cell]]
 id = "wavelabs"
-config = "/home/ubuntu/sim-ep-run/cells/wavelabs.toml"
+config = "${SIMEP_RUN:-/home/ubuntu/sim-ep-run}/cells/wavelabs.toml"
 
 [[cell]]
 id = "westagile"
-config = "/home/ubuntu/sim-ep-run/cells/westagile.toml"
+config = "${SIMEP_RUN:-/home/ubuntu/sim-ep-run}/cells/westagile.toml"

@@ -5,6 +5,7 @@ edition.workspace = true
 publish = false
 
 [dependencies]
+common.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 toml.workspace = true

@@ -1,6 +1,6 @@
 port = 19800
-tls_dir = "/home/ubuntu/cell-sim-run/global/tls"
-state_file = "/home/ubuntu/cell-sim-run/global/state.json"
+tls_dir = "${CELLSIM_RUN:-/home/ubuntu/cell-sim-run}/global/tls"
+state_file = "${CELLSIM_RUN:-/home/ubuntu/cell-sim-run}/global/state.json"
 credential_ttl_s = 14400
 region_wait_s = 10
 queue_retry_s = 5
@@ -9,10 +9,10 @@ queue_retry_s = 5
 id = "region-a"
 rcp = "127.0.0.1:19804"
 eki = "127.0.0.1:19805"
-tls_dir = "/home/ubuntu/cell-sim-run/global/regions/region-a/tls"
+tls_dir = "${CELLSIM_RUN:-/home/ubuntu/cell-sim-run}/global/regions/region-a/tls"
 
 [[regions]]
 id = "region-b"
 rcp = "127.0.0.1:19814"
 eki = "127.0.0.1:19815"
-tls_dir = "/home/ubuntu/cell-sim-run/global/regions/region-b/tls"
+tls_dir = "${CELLSIM_RUN:-/home/ubuntu/cell-sim-run}/global/regions/region-b/tls"
