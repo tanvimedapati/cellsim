@@ -9,6 +9,8 @@ use std::time::{Duration, Instant};
 
 const TOKEN_BYTES: usize = 24;
 const BEARER: &str = "Bearer ";
+const MAX_FAILURES: u32 = 5;
+const LOCKOUT: Duration = Duration::from_secs(300);
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct User {
@@ -33,6 +35,13 @@ pub struct Sessions {
     users: Vec<User>,
     ttl: Duration,
     live: Mutex<HashMap<String, (Who, Instant)>>,
+    misses: Mutex<HashMap<String, (u32, Instant)>>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Refused {
+    Wrong,
+    Locked(u64),
 }
 
 fn same(a: &str, b: &str) -> bool {
@@ -50,14 +59,51 @@ impl Sessions {
             users,
             ttl,
             live: Mutex::new(HashMap::new()),
+            misses: Mutex::new(HashMap::new()),
         }
     }
 
-    pub fn login(&self, name: &str, password: &str, console: &str) -> Option<(String, Who)> {
-        let u = self
+    fn key(name: &str, console: &str) -> String {
+        format!("{console}/{name}")
+    }
+
+    fn locked(&self, key: &str) -> Option<u64> {
+        let m = self.misses.lock().ok()?;
+        let (n, at) = m.get(key)?;
+        let left = LOCKOUT.checked_sub(at.elapsed())?;
+        (*n >= MAX_FAILURES).then_some(left.as_secs() + 1)
+    }
+
+    fn miss(&self, key: &str) {
+        if let Ok(mut m) = self.misses.lock() {
+            m.retain(|_, (_, at)| at.elapsed() < LOCKOUT);
+            let e = m.entry(key.to_string()).or_insert((0, Instant::now()));
+            e.0 += 1;
+            e.1 = Instant::now();
+        }
+    }
+
+    pub fn login(
+        &self,
+        name: &str,
+        password: &str,
+        console: &str,
+    ) -> Result<(String, Who), Refused> {
+        let key = Self::key(name, console);
+        if let Some(s) = self.locked(&key) {
+            return Err(Refused::Locked(s));
+        }
+        let Some(u) = self
             .users
             .iter()
-            .find(|u| same(&u.name, name) && same(&u.password, password) && u.console == console)?;
+            .find(|u| same(&u.name, name) && same(&u.password, password) && u.console == console)
+        else {
+            self.miss(&key);
+            return Err(Refused::Wrong);
+        };
+        if let Ok(mut m) = self.misses.lock() {
+            m.remove(&key);
+        }
         let who = Who {
             name: u.name.clone(),
             role: u.role.clone(),
@@ -67,12 +113,12 @@ impl Sessions {
             console: u.console.clone(),
         };
         let mut raw = [0u8; TOKEN_BYTES];
-        getrandom::getrandom(&mut raw).ok()?;
+        getrandom::getrandom(&mut raw).map_err(|_| Refused::Wrong)?;
         let token = hex::encode(raw);
-        let mut live = self.live.lock().ok()?;
+        let mut live = self.live.lock().map_err(|_| Refused::Wrong)?;
         live.retain(|_, (_, at)| at.elapsed() < self.ttl);
         live.insert(token.clone(), (who.clone(), Instant::now()));
-        Some((token, who))
+        Ok((token, who))
     }
 
     pub fn find(&self, token: &str) -> Option<Who> {
@@ -123,4 +169,76 @@ pub async fn gate(
     }
     req.extensions_mut().insert(who);
     Ok(next.run(req).await)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn pool() -> Sessions {
+        let u = User {
+            name: "ann".into(),
+            password: "pw".into(),
+            role: "admin".into(),
+            tenant: String::new(),
+            console: "dash".into(),
+        };
+        Sessions::new(vec![u], Duration::from_secs(60))
+    }
+
+    #[test]
+    fn good() {
+        assert!(pool().login("ann", "pw", "dash").is_ok());
+    }
+
+    #[test]
+    fn wrong() {
+        assert_eq!(
+            pool().login("ann", "no", "dash").unwrap_err(),
+            Refused::Wrong
+        );
+    }
+
+    #[test]
+    fn locks() {
+        let p = pool();
+        for _ in 0..MAX_FAILURES {
+            let _ = p.login("ann", "no", "dash");
+        }
+        assert!(matches!(
+            p.login("ann", "pw", "dash"),
+            Err(Refused::Locked(_))
+        ));
+    }
+
+    #[test]
+    fn under_limit() {
+        let p = pool();
+        for _ in 0..MAX_FAILURES - 1 {
+            let _ = p.login("ann", "no", "dash");
+        }
+        assert!(p.login("ann", "pw", "dash").is_ok());
+    }
+
+    #[test]
+    fn resets() {
+        let p = pool();
+        for _ in 0..MAX_FAILURES - 1 {
+            let _ = p.login("ann", "no", "dash");
+        }
+        let _ = p.login("ann", "pw", "dash");
+        for _ in 0..MAX_FAILURES - 1 {
+            let _ = p.login("ann", "no", "dash");
+        }
+        assert!(p.login("ann", "pw", "dash").is_ok());
+    }
+
+    #[test]
+    fn per_user() {
+        let p = pool();
+        for _ in 0..MAX_FAILURES {
+            let _ = p.login("bob", "no", "dash");
+        }
+        assert!(p.login("ann", "pw", "dash").is_ok());
+    }
 }

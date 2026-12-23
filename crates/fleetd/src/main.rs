@@ -13,6 +13,8 @@ use tokio::process::{Child, Command};
 use tokio::sync::Mutex;
 
 const BEARER: &str = "Bearer ";
+const TOKEN_ENV: &str = "FLEETD_TOKEN";
+const PLACEHOLDER_TOKEN: &str = "change-me-fleet";
 const SEED_FILE: &str = "eki.seed";
 const TOKENS_FILE: &str = "tokens.txt";
 const RESULT_FILE: &str = "results.json";
@@ -358,7 +360,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args()
         .nth(1)
         .ok_or("usage: fleetd <fleetd.toml>")?;
-    let cfg: Cfg = toml::from_str(&std::fs::read_to_string(path)?)?;
+    let mut cfg: Cfg = toml::from_str(&std::fs::read_to_string(path)?)?;
+    if let Some(t) = std::env::var(TOKEN_ENV).ok().filter(|t| !t.is_empty()) {
+        cfg.fleetd.token = t;
+    }
+    if cfg.fleetd.token == PLACEHOLDER_TOKEN {
+        println!("fleetd warning : the token is the placeholder, set {TOKEN_ENV}");
+    }
     let listen = cfg.fleetd.listen.clone();
     let adopted = adopt(&cfg.fleetd.work, &cfg.fleetd.bin);
     println!("fleetd adopted {} running fleets", adopted.len());

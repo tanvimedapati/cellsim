@@ -1,5 +1,5 @@
 [fleetd]
-listen = "0.0.0.0:18900"
+listen = "127.0.0.1:18900"
 token = "change-me-fleet"
 bin = "/home/ubuntu/sim-ep-run/bin/sim-ep"
 work = "/home/ubuntu/sim-ep-run/fleets"

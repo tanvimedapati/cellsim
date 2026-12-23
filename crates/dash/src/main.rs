@@ -5,7 +5,7 @@ mod probe;
 mod prom;
 mod trace;
 
-use auth::{gate, Gate, Need, Sessions, User, Who};
+use auth::{gate, Gate, Need, Refused, Sessions, User, Who};
 use axum::extract::{Extension, Path, Query, State};
 use axum::http::{header, StatusCode};
 use axum::middleware::from_fn_with_state;
@@ -26,6 +26,7 @@ use std::path::Path as FsPath;
 use std::sync::Arc;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+const FLEETD_TOKEN_ENV: &str = "FLEETD_TOKEN";
 const DB_HOST: &str = "127.0.0.1";
 const MAX_POOL: u32 = 4;
 const JSON: &str = "application/json";
@@ -313,7 +314,10 @@ async fn login(State(a): State<Shared>, Json(b): Json<Login>) -> Reply {
     let (token, who) = a
         .sessions
         .login(&b.user, &b.password, &b.console)
-        .ok_or(StatusCode::UNAUTHORIZED)?;
+        .map_err(|e| match e {
+            Refused::Wrong => StatusCode::UNAUTHORIZED,
+            Refused::Locked(_) => StatusCode::TOO_MANY_REQUESTS,
+        })?;
     Ok(
         Json(json!({"token": token, "name": who.name, "role": who.role, "tenant": who.tenant}))
             .into_response(),
@@ -1838,7 +1842,13 @@ fn tenant_routes() -> Router<Shared> {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let path = std::env::args().nth(1).ok_or("usage: dash <dash.toml>")?;
-    let file: DashFile = toml::from_str(&std::fs::read_to_string(&path)?)?;
+    let mut file: DashFile = toml::from_str(&std::fs::read_to_string(&path)?)?;
+    if let Some(t) = std::env::var(FLEETD_TOKEN_ENV)
+        .ok()
+        .filter(|t| !t.is_empty())
+    {
+        file.dash.fleetd_token = t;
+    }
     let sessions = Arc::new(Sessions::new(
         file.user,
         Duration::from_secs(file.dash.session_ttl_s),
