@@ -92,7 +92,13 @@ impl Control for NullControl {
 pub fn queue_file(dir: &std::path::Path, control_addr: &str) -> PathBuf {
     let tag: String = control_addr
         .chars()
-        .map(|c| if c.is_ascii_alphanumeric() || c == '.' { c } else { '-' })
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || c == '.' {
+                c
+            } else {
+                '-'
+            }
+        })
         .collect();
     dir.join(format!("{QUEUE_PREFIX}{tag}{QUEUE_SUFFIX}"))
 }
@@ -407,6 +413,9 @@ mod tests {
     #[test]
     fn file_per_address() {
         let d = std::path::Path::new("/x");
-        assert_ne!(queue_file(d, "127.0.0.1:19206"), queue_file(d, "127.0.0.1:19306"));
+        assert_ne!(
+            queue_file(d, "127.0.0.1:19206"),
+            queue_file(d, "127.0.0.1:19306")
+        );
     }
 }
