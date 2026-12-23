@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState } from 'react'
 import { createRoot } from 'react-dom/client'
 import '../../shared/kit.css'
 import { missing, Login, Shell, session, useData, usePaged, Strip, Badge, Section, Grid, Empty, Table, PagedTable, Pager, Bars, ScopeBar, useScope, useSeries, useEvents, PanelChart, EventChart, CellPick, useCells, Notice, post, del, n, ago } from '../../shared/kit.jsx'
@@ -132,13 +132,13 @@ function TEndpoints({ base, tenant, canWrite }) {
   return <>
     <div className="row-actions">{['', 'active', 'suspended'].map(s => <button key={s} className={s === status ? 'sel' : ''} onClick={() => setStatus(s)}>{s || 'all'}</button>)}</div>
     {canWrite && <div className="row-actions">
-      <span className="muted">{ids.length} selected on this page</span>
+      <span className="muted"><b>Ticked</b> : {ids.length} selected on this page</span>
       {ACTIONS.map(([k, l]) => <button key={k} disabled={busy || !ids.length} onClick={() => run(k, { ep_ids: ids })}>{l}</button>)}
-      <span className="muted">or the first</span><input type="number" min="1" value={count} onChange={e => setCount(+e.target.value)} style={{ width: 70 }} />
+      <span className="muted"><b>First N</b> : the first</span><input type="number" min="1" value={count} onChange={e => setCount(+e.target.value)} style={{ width: 70 }} />
       {ACTIONS.map(([k, l]) => <button key={k} disabled={busy} onClick={() => run(k, { count })}>{l}</button>)}
     </div>}
-    {canWrite && <div className="row-actions"><span className="muted">Whole tenant</span>
-      {ACTIONS.map(([k, l]) => <button key={k} disabled={busy} onClick={() => window.confirm(l + ' every endpoint of ' + tenant + '?') && run(k, { all: true })}>{l}</button>)}</div>}
+    {canWrite && <div className="row-actions"><span className="muted"><b>Whole tenant</b> : every endpoint</span>
+      {ACTIONS.map(([k, l]) => <button key={k} disabled={busy} onClick={() => window.confirm(l + ' for EVERY endpoint of ' + tenant + '? This is not limited to the ticked ones.') && run(k, { all: true })}>{l}</button>)}</div>}
     <Notice note={note} />
     {pull && canWrite && <p className="muted">Endpoints do not hold a connection, so suspend, key and policy changes reach them at their next sign-in.</p>}
     {!data ? <Empty text={missing(error) || 'Loading'} /> : <>
@@ -346,6 +346,8 @@ function Operations({ canWrite, pickTenant }) {
   const [p, setP] = useState({ tenant: '', count: 50, group: '' })
   const [note, setNote] = useState(null)
   const go = async (fn, ok) => { try { const r = await fn(); setNote({ text: ok(r) }) } catch (e) { setNote({ bad: true, text: e.message }) } }
+  const noteAt = useRef(null)
+  useEffect(() => { if (note) noteAt.current?.scrollIntoView({ behavior: 'smooth', block: 'center' }) }, [note])
   const list = fl.data?.fleets || []
   const regionIds = (regs?.regions || []).map(r => r.id)
   const inRegion = cells.filter(c => !t.region || c.region === t.region)
@@ -356,7 +358,7 @@ function Operations({ canWrite, pickTenant }) {
   const draft = usePolicyDraft(baseP)
   return <>
     {!canWrite && <p className="notice">This account is read-only. Sign in as an administrator to make changes.</p>}
-    <Notice note={note} />
+    <div ref={noteAt}><Notice note={note} /></div>
     <Section title="Create a tenant" note="The Global control plane places the tenant in a region. Pick a region and cell yourself, or leave both automatic.">
       <div className="form">
         <label>Name<input value={t.name} onChange={e => setT({ ...t, name: e.target.value })} placeholder="Tenant name" /></label>
