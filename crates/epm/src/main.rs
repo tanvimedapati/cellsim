@@ -4,6 +4,7 @@ use common::metrics;
 use common::pki::{acceptor, read, CA_CERT, CLIENTS_CA, EPM_CERT, EPM_KEY, POLICY_PUB};
 use eki_stub::seed;
 use eki_stub::source::{KeySource, SeedSource, CELL_ROLE};
+use epm::admit::Admit;
 use epm::auth::Authenticator;
 use epm::bundles::{from_settings, MemBundles};
 use epm::endpoints::PgEndpoints;
@@ -133,7 +134,15 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     serve(
         listener,
         tls,
-        app_with(reg, Arc::new(handler), registry),
+        app_with(
+            reg,
+            Arc::new(Admit::new(
+                handler,
+                cfg.admit.clone(),
+                Duration::from_secs(cfg.auth.nonce_ttl_s),
+            )),
+            registry,
+        ),
         HANDSHAKE_TIMEOUT,
     )
     .await;

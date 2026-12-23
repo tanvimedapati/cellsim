@@ -7,7 +7,7 @@ use crate::peers;
 use crate::recorder::{self, Recorder, Row};
 use crate::store::{self, Saved};
 use common::client::HttpClient;
-use common::config::Settings;
+use common::config::{Retry, Settings};
 use common::metrics::Meter;
 use common::pki::{read, CA_CERT, EPM_NAME, POLICY_PUB};
 use common::tls;
@@ -57,6 +57,8 @@ pub struct Plan {
     pub peers: Option<PeerTiming>,
     pub renew_fraction: Option<f64>,
     pub pull: bool,
+    pub retry: Retry,
+    pub slots: bool,
 }
 
 #[derive(Clone)]
@@ -241,6 +243,8 @@ pub fn settings_for(plan: &Plan, ep_id: &str) -> AgentSettings {
         policy_pub: plan.policy_pub.clone(),
         peer: None,
         renew: None,
+        retry: plan.retry.clone(),
+        slots: plan.slots,
     }
 }
 
@@ -370,6 +374,8 @@ pub fn plan_from_config(
         }),
         renew_fraction: Some(cfg.cert.renew_fraction),
         pull: cfg.session.pull(),
+        retry: cfg.retry.clone(),
+        slots: cfg.auth.slots,
     })
 }
 

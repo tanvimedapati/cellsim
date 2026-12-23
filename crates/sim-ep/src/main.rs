@@ -170,6 +170,8 @@ async fn single(a: &[String]) -> Result<(), Fail> {
         policy_pub: fleet::policy_pub(&cfg),
         peer: None,
         renew: None,
+        retry: cfg.retry.clone(),
+        slots: cfg.auth.slots,
     };
     let mut agent = Agent::new(settings, link);
     agent

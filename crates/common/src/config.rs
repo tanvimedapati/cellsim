@@ -75,6 +75,8 @@ pub struct Auth {
     pub lockout_s: u64,
     pub nonce_ttl_s: u64,
     pub nonce_bytes: usize,
+    #[serde(default)]
+    pub slots: bool,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -137,7 +139,59 @@ pub struct Fleet {
     pub ramp_per_s: u32,
     pub start_delay_max_s: u64,
 }
+const ADMIT_WORKERS: usize = 8;
+const ADMIT_QUEUE_LEN: usize = 256;
+const ADMIT_WAIT_MS: u64 = 2000;
+const ADMIT_RETRY_MIN_S: u64 = 1;
+const ADMIT_RETRY_MAX_S: u64 = 5;
+const RETRY_TRIES: u32 = 5;
+const RETRY_BASE_MS: u64 = 500;
+const RETRY_CAP_S: u64 = 30;
+const RETRY_JITTER_PCT: u32 = 50;
 
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Admit {
+    pub enabled: bool,
+    pub workers: usize,
+    pub queue_len: usize,
+    pub max_wait_ms: u64,
+    pub retry_min_s: u64,
+    pub retry_max_s: u64,
+}
+
+impl Default for Admit {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            workers: ADMIT_WORKERS,
+            queue_len: ADMIT_QUEUE_LEN,
+            max_wait_ms: ADMIT_WAIT_MS,
+            retry_min_s: ADMIT_RETRY_MIN_S,
+            retry_max_s: ADMIT_RETRY_MAX_S,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(default)]
+pub struct Retry {
+    pub tries: u32,
+    pub base_ms: u64,
+    pub cap_s: u64,
+    pub jitter_pct: u32,
+}
+
+impl Default for Retry {
+    fn default() -> Self {
+        Self {
+            tries: RETRY_TRIES,
+            base_ms: RETRY_BASE_MS,
+            cap_s: RETRY_CAP_S,
+            jitter_pct: RETRY_JITTER_PCT,
+        }
+    }
+}
 #[derive(Debug, Clone, Deserialize)]
 pub struct Targets {
     pub auth_p99_ms: u64,
@@ -186,6 +240,10 @@ pub struct Settings {
     pub cert: Cert,
     pub policy: Policy,
     pub fleet: Fleet,
+    #[serde(default)]
+    pub retry: Retry,
+    #[serde(default)]
+    pub admit: Admit,
     pub targets: Targets,
     pub checks: Checks,
     pub remote: Remote,

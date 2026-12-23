@@ -1,12 +1,16 @@
+use crate::backoff;
+use crate::fleet::unit;
 use crate::identity::new_identity_for;
 use crate::keyring::KeyRing;
 use crate::link::{now_ms, Link, LinkError};
 use crate::peers::Far;
 use crate::policy::LocalPolicy;
 use crate::recorder::{self, Recorder};
+use crate::slot;
 use crate::store;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use common::config::Retry;
 use common::metrics::{result_of, Dir, Meter};
 use common::squeeze;
 use eki_stub::source::KEY_LEN;
@@ -28,7 +32,6 @@ const RENEW_RETRY: Duration = Duration::from_secs(30);
 const POLICY_RETRY: Duration = Duration::from_secs(15);
 const POLICY_JITTER_MS: u64 = 10_000;
 const POLICY_TRIES: u32 = 8;
-const NAME_HASH_STEP: u64 = 31;
 
 #[derive(Debug, thiserror::Error)]
 pub enum AgentError {
@@ -36,6 +39,8 @@ pub enum AgentError {
     Link(#[from] LinkError),
     #[error("refused: {0:?}")]
     Refused(ErrorCode),
+    #[error("busy, retry after {0:?}")]
+    Busy(Option<u64>),
     #[error("unexpected reply: {0}")]
     Unexpected(String),
     #[error("no key to answer with")]
@@ -50,6 +55,8 @@ pub struct Stats {
     pub failed: u64,
     pub keysets: u64,
     pub recovered: u64,
+    pub retried: u64,
+    pub gave_up: u64,
     pub pings: u64,
     pub out_of_keys: u64,
     pub policy_acks: u64,
@@ -111,6 +118,8 @@ pub struct Settings {
     pub step_wait: Duration,
     pub auth_every: Option<Duration>,
     pub policy_pub: String,
+    pub retry: Retry,
+    pub slots: bool,
 }
 
 pub struct Agent {
@@ -148,11 +157,18 @@ fn seconds_of(stamp: &str) -> Result<u64, AgentError> {
 
 fn refused(r: EpReply) -> AgentError {
     match r {
+        EpReply::Error(e)
+            if matches!(
+                e.code,
+                ErrorCode::Overloaded | ErrorCode::UpstreamUnavailable
+            ) =>
+        {
+            AgentError::Busy(e.retry_after_s)
+        }
         EpReply::Error(e) => AgentError::Refused(e.code),
         other => AgentError::Unexpected(format!("{other:?}")),
     }
 }
-
 impl Agent {
     pub fn new(cfg: Settings, link: Link) -> Self {
         let cfg_pub = cfg.policy_pub.clone();
@@ -323,13 +339,28 @@ impl Agent {
         self.link.end_cycle();
     }
 
-    fn retry_delay(&self) -> Duration {
-        let hash = self.cfg.ep_id.bytes().fold(0u64, |a, b| {
-            a.wrapping_mul(NAME_HASH_STEP).wrapping_add(u64::from(b))
-        });
-        POLICY_RETRY + Duration::from_millis(hash % POLICY_JITTER_MS)
+    fn name_hash(&self) -> u64 {
+        slot::hash_of(&self.cfg.ep_id)
     }
 
+    fn retry_delay(&self) -> Duration {
+        POLICY_RETRY + Duration::from_millis(self.name_hash() % POLICY_JITTER_MS)
+    }
+
+    fn after_auth(&self, planned: tokio::time::Instant, first: bool) -> tokio::time::Instant {
+        let interval = u64::try_from(self.auth_every.as_millis()).unwrap_or(u64::MAX);
+        if !(self.cfg.slots && first) || interval == 0 {
+            return planned + self.auth_every;
+        }
+        let now = now_ms();
+        let phase = slot::phase_ms(self.name_hash(), interval);
+        let at = slot::next_ms(phase, interval, now + slot::guard_ms(interval));
+        tokio::time::Instant::now() + Duration::from_millis(at - now)
+    }
+
+    fn jitter(&self) -> f64 {
+        unit(self.name_hash().wrapping_add(self.stats.retried))
+    }
     async fn fetch_policy(&mut self, ver: u64) {
         self.policy_want = self.policy_want.max(ver);
         let want = self.policy_want;
@@ -517,7 +548,24 @@ impl Agent {
 
     pub async fn auth_once(&mut self) -> Result<u32, AgentError> {
         let started = Instant::now();
-        let out = self.try_auth().await;
+        let mut tries = 0;
+        let out = loop {
+            let out = self.try_auth().await;
+            let hint = match &out {
+                Err(AgentError::Busy(h)) => Some(*h),
+                Err(AgentError::Link(_)) => Some(None),
+                _ => None,
+            };
+            let Some(hint) = hint else { break out };
+            if tries >= self.cfg.retry.tries {
+                self.stats.gave_up += 1;
+                break out;
+            }
+            let pause = backoff::wait(&self.cfg.retry, tries, hint, self.jitter());
+            tries += 1;
+            self.stats.retried += 1;
+            tokio::time::sleep(pause).await;
+        };
         self.rec
             .record(recorder::AUTH, started.elapsed(), out.is_ok());
         match &out {
@@ -648,6 +696,7 @@ impl Agent {
             .renew
             .map(|r| start + Duration::from_secs(r.at_s.saturating_sub(now_s())));
         let mut left = rounds;
+        let mut spread = false;
         while left > 0 && !self.suspended {
             while let Some(p) = self.link.take_push() {
                 self.on_push(p).await?;
@@ -684,7 +733,8 @@ impl Agent {
                     self.after_pull(&out).await;
                 }
                 tick(&self.stats);
-                next_auth += self.auth_every;
+                next_auth = self.after_auth(next_auth, !spread);
+                spread = true;
                 left -= 1;
             }
             if let Some(due) = next_peer.filter(|d| now >= *d) {
@@ -718,6 +768,7 @@ impl Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use proto::error::ErrorReply;
 
     fn stats(ms: &[u64]) -> Stats {
         Stats {
@@ -742,5 +793,17 @@ mod tests {
         assert_eq!(s.percentile(0.0), Some(Duration::from_millis(10)));
         assert_eq!(s.percentile(50.0), Some(Duration::from_millis(30)));
         assert_eq!(s.percentile(100.0), Some(Duration::from_millis(50)));
+    }
+
+    #[test]
+    fn busy_maps() {
+        let r = EpReply::Error(ErrorReply::new(ErrorCode::Overloaded, "x").retry_after(5));
+        assert!(matches!(refused(r), AgentError::Busy(Some(5))));
+    }
+
+    #[test]
+    fn others_stay() {
+        let r = EpReply::Error(ErrorReply::new(ErrorCode::BadMac, "x"));
+        assert!(matches!(refused(r), AgentError::Refused(ErrorCode::BadMac)));
     }
 }

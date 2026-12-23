@@ -10,6 +10,8 @@ pub const KAUTH_REUSE_REFUSED: &str = "onedome_kauth_reuse_refused_total";
 pub const SIM_ENDPOINTS: &str = "onedome_sim_endpoints";
 pub const KEY_SETS_HELD: &str = "onedome_key_sets_held";
 pub const POLICY_ACK_SECONDS: &str = "onedome_policy_ack_seconds";
+pub const ADMIT_WAITING: &str = "onedome_admit_waiting";
+pub const ADMIT_IN_FLIGHT: &str = "onedome_admit_in_flight";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Dir {
@@ -55,6 +57,11 @@ impl Meter {
 
     pub fn endpoints(&self, state: &'static str, n: f64) {
         gauge!(SIM_ENDPOINTS, "module" => self.module, "state" => state).set(n);
+    }
+
+    pub fn admission(&self, waiting: f64, in_flight: f64) {
+        gauge!(ADMIT_WAITING, "module" => self.module).set(waiting);
+        gauge!(ADMIT_IN_FLIGHT, "module" => self.module).set(in_flight);
     }
 
     pub fn key_sets(&self, n: f64) {
@@ -151,6 +158,8 @@ mod tests {
             KEY_SETS_HELD,
             KAUTH_REUSE_REFUSED,
             POLICY_ACK_SECONDS,
+            ADMIT_WAITING,
+            ADMIT_IN_FLIGHT,
         ] {
             assert!(n.starts_with("onedome_"));
         }

@@ -31,6 +31,7 @@ client_cert_days = 1
 
 [auth]
 interval_s = 600
+slots = true
 max_failures = 5
 lockout_s = 300
 nonce_ttl_s = 30
@@ -97,3 +98,17 @@ group = "finance"
 cell_id = "cell-stress-peer"
 endpoints = 100
 tenant = "stress"
+
+[retry]
+tries = 5
+base_ms = 500
+cap_s = 30
+jitter_pct = 50
+
+[admit]
+enabled = true
+workers = 8
+queue_len = 256
+max_wait_ms = 2000
+retry_min_s = 1
+retry_max_s = 5

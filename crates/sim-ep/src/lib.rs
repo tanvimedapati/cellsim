@@ -8,4 +8,6 @@ pub mod peers;
 pub mod policy;
 pub mod recorder;
 pub mod replay;
+pub mod slot;
 pub mod store;
+pub mod backoff;
