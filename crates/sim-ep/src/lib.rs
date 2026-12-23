@@ -1,4 +1,5 @@
 pub mod agent;
+pub mod backoff;
 pub mod burst;
 pub mod fleet;
 pub mod identity;
@@ -10,4 +11,3 @@ pub mod recorder;
 pub mod replay;
 pub mod slot;
 pub mod store;
-pub mod backoff;
